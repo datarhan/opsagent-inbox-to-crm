@@ -37,7 +37,11 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE TABLE IF NOT EXISTS approval_queue (
     id           INTEGER PRIMARY KEY,
     action_id    INTEGER NOT NULL UNIQUE REFERENCES actions(id),
-    reason       TEXT NOT NULL,
+    message_hash TEXT NOT NULL REFERENCES records(message_hash),
+    action_type  TEXT NOT NULL CHECK (action_type IN ('schedule_payment', 'issue_refund')),
+    amount       TEXT,                   -- as stated in the email; NULL when the email gives none
+    currency     TEXT,
+    reason       TEXT NOT NULL,          -- always starts with "payment" or "refund"
     payload_hash TEXT NOT NULL,          -- what the approver was shown
     status       TEXT NOT NULL,          -- pending, approved, rejected
     decided_by   TEXT,
@@ -98,9 +102,10 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
             )
             if held:
                 conn.execute(
-                    "INSERT INTO approval_queue (action_id, reason, payload_hash, status, created_at)"
-                    " VALUES (?,?,?,?,?)",
-                    (cur.lastrowid, action["hold_reason"], digest, "pending", now()),
+                    "INSERT INTO approval_queue (action_id, message_hash, action_type, amount, currency, reason,"
+                    " payload_hash, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (cur.lastrowid, record["message_hash"], action["type"], action["payload"].get("amount"),
+                     action["payload"].get("currency"), action["hold_reason"], digest, "pending", now()),
                 )
         conn.execute("COMMIT")
         return True

@@ -150,7 +150,20 @@ is narrower than that, and worth knowing:
 | --- | --- | --- |
 | `records` | email | `message_hash` (primary key), `message_id`, `category`, `status` (`processed`, `ignored`, `quarantined`, `needs_review`), `route` (`rules`, `guard`, `model`), `fields_json`, `notes_json` |
 | `actions` | action taken or proposed | `message_hash`, `action_type` (`create_lead`, `create_ticket`, `schedule_payment`, `issue_refund`), `payload_json`, `status` (`executed`, `pending_approval`, `rejected`) |
-| `approval_queue` | action waiting for a person | `action_id`, `reason`, `status` (`pending`, `approved`, `rejected`), `decided_by`, `decided_at` |
+| `approval_queue` | refund or payment waiting for a person | `action_id`, `message_hash`, `action_type` (`schedule_payment` or `issue_refund`, nothing else), `amount`, `currency`, `reason` (starts with `payment` or `refund`), `status` (`pending`, `approved`, `rejected`), `decided_by`, `decided_at` |
+
+Only refunds and payments are ever queued, and a row is queued for one of these reasons:
+
+| Queued because | `amount` in the row | On the sample inbox |
+| --- | --- | --- |
+| The payment or refund is over the limit (500.00) | over 500.00 | 19 |
+| The invoice comes from a vendor that is not on the approved list, or from a domain that is not the one on file | any, also under the limit | 12 |
+| The refund request or the invoice states no amount | empty | 4 |
+
+That is the 35 rows the sample inbox queues; a row with two reasons is counted under the vendor one.
+So a queued row can have a small amount or none: the limit is one reason to hold, not the only one. Every
+refund or payment over the limit is in the queue; none is executed without a decision. `actions.status` for a
+queued row is `pending_approval` until a person decides.
 
 "Executed" in this demo means the action row is marked executed. Nothing is sent to a real CRM, bank or
 helpdesk.

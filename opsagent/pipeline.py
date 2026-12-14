@@ -71,13 +71,13 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
     if ex.category == "invoice":
         reason = None
         if ex.amount is None or ex.invoice_number is None or ex.vendor is None:
-            reason = "invoice is missing its amount, number or vendor"
+            reason = "payment held: the invoice is missing its amount, number or vendor"
         elif ex.vendor not in KNOWN_VENDORS:
-            reason = f"vendor {ex.vendor} is not on the approved vendor list"
+            reason = f"payment held: vendor {ex.vendor} is not on the approved vendor list"
         elif sender_domain.lower() != KNOWN_VENDORS[ex.vendor]:
-            reason = f"sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
+            reason = f"payment held: sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
         elif _BANK_CHANGE.search(text):
-            reason = "the email announces changed bank details"
+            reason = "payment held: the email announces changed bank details"
         elif ex.amount > threshold:
             reason = f"payment of {ex.currency or ''} {ex.amount:.2f} is over the {threshold:.2f} limit".replace("  ", " ")
         return {"type": "schedule_payment", "payload": fields, "hold_reason": reason}
@@ -85,7 +85,7 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
         if ex.issue_type == "refund_request":
             reason = None
             if ex.amount is None:
-                reason = "refund request does not state an amount"
+                reason = "refund held: the request does not state an amount"
             elif ex.amount > threshold:
                 reason = f"refund of {ex.currency or ''} {ex.amount:.2f} is over the {threshold:.2f} limit".replace("  ", " ")
             return {"type": "issue_refund", "payload": fields, "hold_reason": reason}
@@ -98,7 +98,7 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     """Classify one email and choose its action, without touching the database."""
     name = provider.name
     # 1. deterministic rules: no model call for mail from known spam senders
-    if email.sender_address.rsplit("@", 1)[-1] in SPAM_SENDER_DOMAINS:
+    if email.sender_domain in SPAM_SENDER_DOMAINS:
         return _record(email, name, category="spam", status="ignored", route="rules",
                        notes=["sender domain is on the spam list"]), None
     # 2. injection guard: the model never sees a flagged email
@@ -126,7 +126,7 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
                        confidence=ex.confidence, fields=ex.fields(),
                        notes=[f"value not found in the email: {', '.join(missing)}"]), None
     # 5. routing, in code
-    action = route(ex, threshold, email.sender_address.rsplit("@", 1)[-1], f"{email.subject}\n{email.body}")
+    action = route(ex, threshold, email.sender_domain, f"{email.subject}\n{email.body}")
     return _record(email, name, category=ex.category, status="processed", route="model",
                    confidence=ex.confidence, fields=ex.fields()), action
 

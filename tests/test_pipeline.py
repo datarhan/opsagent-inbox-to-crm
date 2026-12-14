@@ -238,3 +238,50 @@ def test_changed_bank_details_are_held_even_from_the_right_domain(conn, scripted
     pipeline.run([email], scripted, conn)
     assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
     assert "bank details" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]
+
+
+@pytest.mark.parametrize("sender", [
+    "Pat <a@evil.example> <b@aldergatesteel.example>",
+    "a@evil.example, accounts@aldergatesteel.example",
+    "Pat <accounts@aldergatesteel.example>, Eve <e@evil.example>",
+    "\"accounts@aldergatesteel.example\" <a@evil.example>",
+    "Pat <a@evil.example>@aldergatesteel.example",
+    "accounts@evil.example@aldergatesteel.example",
+    "Pat <accounts@aldergatesteel.example",
+    "Pat <accounts@aldergatesteel.example>\nBcc: x@evil.example",
+    "accounts@aldergatesteel.example.",
+    "",
+])
+def test_an_unusual_from_header_never_counts_as_the_vendor(conn, scripted, sender):
+    email = make_email("Hello,\n\nInvoice INV-48400 for steel stock. Amount due: $150.00.\n\nRegards,\nPat Hollin\n"
+                       "Aldergate Steel", subject="Invoice INV-48400", sender=sender)
+    assert email.sender_domain != "aldergatesteel.example"
+    pipeline.run([email], scripted, conn)
+    assert conn.execute("SELECT count(*) FROM actions WHERE status = 'executed'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("sender", ["accounts@aldergatesteel.example", "Pat Hollin <Accounts@AldergateSteel.example>",
+                                    "\"Hollin, Pat\" <accounts@aldergatesteel.example>"])
+def test_a_plain_from_header_is_read(sender):
+    assert make_email("x", sender=sender).sender_domain == "aldergatesteel.example"
+
+
+def test_every_queued_row_says_which_refund_or_payment_it_holds(conn, scripted):
+    run_all(conn, scripted)
+    rows = conn.execute("SELECT q.*, a.action_type AS a_type, a.status AS a_status, a.payload_json"
+                        " FROM approval_queue q JOIN actions a ON a.id = q.action_id").fetchall()
+    assert len(rows) == 35
+    for q in rows:
+        assert q["action_type"] == q["a_type"] and q["action_type"] in ("schedule_payment", "issue_refund")
+        assert q["a_status"] == "pending_approval"
+        assert q["reason"].startswith("payment" if q["action_type"] == "schedule_payment" else "refund"), q["reason"]
+        assert q["amount"] == json.loads(q["payload_json"]).get("amount")
+        assert conn.execute("SELECT 1 FROM records WHERE message_hash = ?", (q["message_hash"],)).fetchone()
+    # nothing that is a refund or payment over the limit is anywhere but in the queue
+    over = conn.execute("SELECT count(*) FROM actions WHERE action_type IN ('schedule_payment', 'issue_refund')"
+                        " AND cast(json_extract(payload_json, '$.amount') AS REAL) > 500"
+                        " AND status != 'pending_approval'").fetchone()[0]
+    assert over == 0
+    # leads and tickets never wait for approval
+    assert conn.execute("SELECT count(*) FROM actions WHERE action_type IN ('create_lead', 'create_ticket')"
+                        " AND status != 'executed'").fetchone()[0] == 0

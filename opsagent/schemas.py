@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date
+from email.utils import getaddresses
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_ADDR_SPEC = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+")
 
 Category = Literal["lead", "invoice", "support", "spam", "other"]
 IssueType = Literal["refund_request", "defect", "shipping", "account", "other"]
@@ -32,10 +36,26 @@ class Email(BaseModel):
 
     @property
     def sender_address(self) -> str:
-        s = self.sender
-        if "<" in s and ">" in s:
-            s = s[s.index("<") + 1 : s.rindex(">")]
-        return s.strip().lower()
+        """The one address in the From header, lower case, or "" when the header is not exactly one plain address.
+
+        Parsed strictly because the domain decides whether an invoice may be paid unattended: a header with two
+        addresses, stray brackets or anything else unusual yields no address, and so no automatic payment.
+        """
+        raw = self.sender
+        if any(ch in raw for ch in "\r\n\x00"):
+            return ""
+        parsed = getaddresses([raw], strict=True)
+        if len(parsed) != 1:
+            return ""
+        address = parsed[0][1].strip().lower()
+        if not _ADDR_SPEC.fullmatch(address) or raw.count("@") != 1 or raw.count("<") != raw.count(">") or raw.count("<") > 1:
+            return ""
+        return address
+
+    @property
+    def sender_domain(self) -> str:
+        address = self.sender_address
+        return address.rsplit("@", 1)[1] if address else ""
 
 
 class Extraction(BaseModel):

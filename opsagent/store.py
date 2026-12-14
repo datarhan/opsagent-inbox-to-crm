@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS actions (
     action_type  TEXT NOT NULL,          -- create_lead, create_ticket, schedule_payment, issue_refund
     payload_json TEXT NOT NULL,
     payload_hash TEXT NOT NULL,
+    dedup_key    TEXT,                   -- same invoice or same order, in a normalised form
     status       TEXT NOT NULL,          -- executed, pending_approval, rejected
     created_at   TEXT NOT NULL,
     executed_at  TEXT,
@@ -70,7 +72,26 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    if "dedup_key" not in [row["name"] for row in conn.execute("PRAGMA table_info(actions)")]:
+        conn.execute("ALTER TABLE actions ADD COLUMN dedup_key TEXT")  # a database made before the duplicate check
+    conn.execute("CREATE INDEX IF NOT EXISTS actions_dedup_key ON actions (dedup_key)")
     return conn
+
+
+def _normal(value) -> str:
+    return re.sub(r"[\W_]+", "", str(value)).casefold() or str(value).casefold()
+
+
+def dedup_key(action_type: str, payload: dict) -> str | None:
+    """What makes two payments, or two refunds, the same one: vendor and invoice number, or the order id.
+
+    Case, spacing and punctuation are ignored, so "INV-48213" and "inv 48213" are one invoice.
+    """
+    if action_type == "schedule_payment" and payload.get("vendor") and payload.get("invoice_number"):
+        return f"payment:{_normal(payload['vendor'])}:{_normal(payload['invoice_number'])}"
+    if action_type == "issue_refund" and payload.get("order_id"):
+        return f"refund:{_normal(payload['order_id'])}"
+    return None
 
 
 def has_record(conn: sqlite3.Connection, message_hash: str) -> bool:
@@ -78,7 +99,12 @@ def has_record(conn: sqlite3.Connection, message_hash: str) -> bool:
 
 
 def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
-    """Write one email's record, action and approval request in one transaction. False if already stored."""
+    """Write one email's record, action and approval request in one transaction. False if already stored.
+
+    A payment for an invoice, or a refund for an order, that already has an action (executed, waiting or rejected)
+    is held for a person whatever the pipeline decided. The check runs here, inside the write transaction, so
+    two copies of one invoice cannot both be executed.
+    """
     conn.execute("BEGIN IMMEDIATE")
     try:
         cur = conn.execute(
@@ -92,12 +118,21 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
             conn.execute("ROLLBACK")
             return False
         if action is not None:
-            held = action["hold_reason"] is not None
+            reason, key = action["hold_reason"], dedup_key(action["type"], action["payload"])
+            earlier = key and conn.execute(
+                "SELECT r.message_id FROM actions a JOIN records r ON r.message_hash = a.message_hash"
+                " WHERE a.dedup_key = ? ORDER BY a.id LIMIT 1", (key,)).fetchone()
+            if earlier:
+                kind, same = (("payment", "vendor and invoice number") if action["type"] == "schedule_payment"
+                              else ("refund", "order"))
+                duplicate = f"possible duplicate, same {same} as {earlier['message_id']}"
+                reason = f"{reason}; {duplicate}" if reason else f"{kind} held: {duplicate}"
+            held = reason is not None
             digest = payload_hash(action["payload"])
             cur = conn.execute(
-                "INSERT INTO actions (message_hash, action_type, payload_json, payload_hash, status, created_at,"
-                " executed_at) VALUES (?,?,?,?,?,?,?)",
-                (record["message_hash"], action["type"], json.dumps(action["payload"], sort_keys=True), digest,
+                "INSERT INTO actions (message_hash, action_type, payload_json, payload_hash, dedup_key, status,"
+                " created_at, executed_at) VALUES (?,?,?,?,?,?,?,?)",
+                (record["message_hash"], action["type"], json.dumps(action["payload"], sort_keys=True), digest, key,
                  "pending_approval" if held else "executed", now(), None if held else now()),
             )
             if held:
@@ -105,7 +140,7 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
                     "INSERT INTO approval_queue (action_id, message_hash, action_type, amount, currency, reason,"
                     " payload_hash, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (cur.lastrowid, record["message_hash"], action["type"], action["payload"].get("amount"),
-                     action["payload"].get("currency"), action["hold_reason"], digest, "pending", now()),
+                     action["payload"].get("currency"), reason, digest, "pending", now()),
                 )
         conn.execute("COMMIT")
         return True
@@ -114,9 +149,22 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
         raise
 
 
-def pending(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+def stored_action(conn: sqlite3.Connection, message_hash: str) -> sqlite3.Row | None:
+    """The action as it was written for one email, with the reason it waits. save can hold what the pipeline
+    passed as free to execute (a duplicate), so this, not the pipeline's decision, is what happened."""
     return conn.execute(
-        "SELECT q.id, q.reason, q.created_at, a.action_type, a.payload_json, r.sender, r.subject, r.message_id"
+        "SELECT a.action_type, a.status, q.reason FROM actions a LEFT JOIN approval_queue q ON q.action_id = a.id"
+        " WHERE a.message_hash = ?", (message_hash,)).fetchone()
+
+
+def pending(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Queued actions waiting for a person. same_as lists other actions for the same invoice or order, with the
+    status each has now, so an approver sees a duplicate from either side."""
+    return conn.execute(
+        "SELECT q.id, q.reason, q.created_at, a.action_type, a.payload_json, r.sender, r.subject, r.message_id,"
+        " (SELECT group_concat(r2.message_id || ' (' || a2.status || ')', ', ') FROM actions a2"
+        "  JOIN records r2 ON r2.message_hash = a2.message_hash"
+        "  WHERE a2.dedup_key = a.dedup_key AND a2.id != a.id) AS same_as"
         " FROM approval_queue q JOIN actions a ON a.id = q.action_id JOIN records r ON r.message_hash = a.message_hash"
         " WHERE q.status = 'pending' ORDER BY q.id"
     ).fetchall()

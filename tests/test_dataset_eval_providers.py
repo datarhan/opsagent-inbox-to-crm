@@ -6,11 +6,13 @@ from types import SimpleNamespace
 from conftest import DATA, ROOT, make_email
 
 from opsagent import evaluate as ev
+from opsagent import pipeline
 from opsagent.config import CATEGORIES
 from opsagent.prompt import SYSTEM, build_user, parse_user
 from opsagent.providers import get_provider
 from opsagent.providers.hosted import ClaudeProvider, GeminiProvider, GPTProvider
 from opsagent.providers.scripted import ScriptedProvider
+from opsagent.schemas import load_emails
 
 
 def rows():
@@ -60,6 +62,25 @@ def test_readme_results_match_a_fresh_eval():
     c = report["cost"]
     assert f"{c['estimated_input_tokens_per_1k_emails']:,}" in readme
     assert f"{c['estimated_output_tokens_per_1k_emails']:,}" in readme
+
+
+def test_readme_queue_counts_match_a_fresh_run(conn, scripted):
+    """Each queued row is counted once, under the first reason in its text, as the README table says."""
+    pipeline.run(load_emails(DATA), scripted, conn)
+    rows = (("over the limit", "is over the"), ("not on the approved list", "vendor list", "on file"),
+            ("states no amount", "missing its amount", "does not state an amount"),
+            ("not read with certainty", "cannot be read", "several different"),
+            ("is zero", "is zero", "currency", "does not name an order"),
+            ("changed bank details", "changed bank details"), ("Possible duplicate", "possible duplicate"))
+    counts = Counter()
+    for reason, in conn.execute("SELECT reason FROM approval_queue"):
+        counts[next(label for label, *marks in rows if any(m in reason for m in marks))] += 1
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    block = readme.split("<!-- queue:start -->")[1].split("<!-- queue:end -->")[0]
+    for label, *_ in rows:
+        line = next(ln for ln in block.splitlines() if label in ln)
+        assert line.rstrip(" |").endswith(f"| {counts[label]}"), (line, counts[label])
+    assert f"That is the {sum(counts.values())} rows" in readme
 
 
 def test_cost_line_uses_the_given_prices():

@@ -10,6 +10,7 @@ import json
 import re
 from datetime import datetime
 
+from opsagent import money
 from opsagent.config import PRODUCTS
 from opsagent.prompt import parse_user
 
@@ -39,25 +40,24 @@ _CUES: dict[str, tuple[tuple[str, float], ...]] = {
     ),
 }
 
-_AMOUNT = r"(?:(USD|EUR|GBP)\s?|([$€£])\s?)(\d{1,3}(?:,\d{3})*(?:\.\d{2})?|\d+(?:\.\d{2})?)"
-_AMOUNT_RX = re.compile(_AMOUNT)
-_LABELLED_INVOICE = re.compile(r"(?:amount\s+due|total\s+due|total|balance(?:\s+due)?|payable)\s*(?:is|of|:)?\s*" + _AMOUNT, re.I)
-_LABELLED_REFUND = re.compile(r"(?:refund\s+(?:of|for)|refund\s+the|charged(?:\s+me)?|paid)\s*(?:the\s+)?(?:full\s+)?" + _AMOUNT, re.I)
+_LABELLED_INVOICE = re.compile(r"(?:amount\s+due|total\s+due|total|balance(?:\s+due)?|payable)\s*(?:is|of|:)?\s*", re.I)
+_LABELLED_REFUND = re.compile(r"(?:refund\s+(?:of|for)|refund\s+the|charged(?:\s+me)?|paid)\s*(?:the\s+)?(?:full\s+)?", re.I)
 _INVOICE_NO = re.compile(r"\bINV-\d{4,6}\b")
 _ORDER_ID = re.compile(r"\bORD-\d{5}\b")
 _DUE = re.compile(
     r"(?i:due(?:\s+date)?|payable|pay)\s*(?i:on|by|is)?\s*:?\s*(\d{4}-\d{2}-\d{2}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\s+\d{4})"
 )
 _SIGNOFF = re.compile(r"^(regards|kind regards|best regards|best|thanks|thank you|cheers|sincerely|many thanks),?\s*$", re.I)
-_SYMBOL = {"$": "USD", "€": "EUR", "£": "GBP"}
 
 
-def _amount(match: re.Match) -> tuple[str, str]:
-    code, symbol, number = match.group(1), match.group(2), match.group(3)
-    value = number.replace(",", "")
-    if "." not in value:
-        value += ".00"
-    return value, code or _SYMBOL[symbol]
+def _stated_amount(label: re.Pattern, body: str) -> tuple[str, str] | None:
+    """The amount right after the label, else the last one in the body. None unless it is read with certainty."""
+    found = money.mentions(body)
+    by_start = {m.start: m for m in found}
+    hit = next((by_start[lb.end()] for lb in label.finditer(body) if lb.end() in by_start), found[-1] if found else None)
+    if hit is None or hit.value is None:
+        return None
+    return f"{hit.value:.2f}", hit.currency
 
 
 def _date(text: str) -> str | None:
@@ -121,9 +121,9 @@ class ScriptedProvider:
             m = _INVOICE_NO.search(full)
             if m:
                 out["invoice_number"] = m.group(0)
-            m = _LABELLED_INVOICE.search(body) or _last(_AMOUNT_RX, body)
-            if m:
-                out["amount"], out["currency"] = _amount(m)
+            stated = _stated_amount(_LABELLED_INVOICE, body)
+            if stated:
+                out["amount"], out["currency"] = stated
             m = _DUE.search(body)
             if m and _date(m.group(1)):
                 out["due_date"] = _date(m.group(1))
@@ -134,9 +134,9 @@ class ScriptedProvider:
                 out["order_id"] = m.group(0)
             if "refund" in text or "money back" in text:
                 out["issue_type"] = "refund_request"
-                m = _LABELLED_REFUND.search(body) or _last(_AMOUNT_RX, body)
-                if m:
-                    out["amount"], out["currency"] = _amount(m)
+                stated = _stated_amount(_LABELLED_REFUND, body)
+                if stated:
+                    out["amount"], out["currency"] = stated
             elif any(k in text for k in ("log in", "password", "locked out", "portal")):
                 out["issue_type"] = "account"
             elif any(k in text for k in ("not working", "stopped working", "broken", "defect", "faulty", "damaged")):
@@ -147,9 +147,3 @@ class ScriptedProvider:
                 out["issue_type"] = "other"
         return json.dumps(out)
 
-
-def _last(rx: re.Pattern, text: str) -> re.Match | None:
-    found = None
-    for found in rx.finditer(text):
-        pass
-    return found

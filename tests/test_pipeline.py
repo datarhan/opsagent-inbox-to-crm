@@ -107,8 +107,9 @@ def test_routing_rules():
 
 
 def test_custom_threshold_is_used():
-    ex = Extraction(category="support", confidence=0.9, issue_type="refund_request", amount="80.00", currency="USD")
-    assert pipeline.route(ex, Decimal("50"))["hold_reason"]
+    ex = Extraction(category="support", confidence=0.9, issue_type="refund_request", amount="80.00", currency="USD",
+                    order_id="ORD-10000")
+    assert "over the 50.00 limit" in pipeline.route(ex, Decimal("50"))["hold_reason"]
     assert pipeline.route(ex, Decimal("100"))["hold_reason"] is None
 
 

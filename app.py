@@ -69,11 +69,14 @@ with run_tab:
                                       "subject": subject, "body": body})
         record, action = pipeline.decide(email, ScriptedProvider(), pipeline.CallStats())
         stored = store.save(conn, record, action)
+        # read the action back: the write can hold what the pipeline passed, for example a repeated invoice
+        written = store.stored_action(conn, record["message_hash"])
         st.session_state.last_custom = {
             "stored": stored, "category": record["category"], "status": record["status"],
             "decided_by": record["route"], "notes": record["notes"], "fields": record["fields"],
-            "action": None if action is None else action["type"],
-            "held_because": None if action is None else action["hold_reason"],
+            "action": None if written is None else written["action_type"],
+            "action_status": None if written is None else written["status"],
+            "held_because": None if written is None else written["reason"],
         }
         st.rerun()
     if "last_custom" in st.session_state:
@@ -82,14 +85,17 @@ with run_tab:
 with queue_tab:
     rows = store.pending(conn)
     st.subheader(f"{len(rows)} action(s) waiting for a person")
-    st.caption("Payments and refunds over 500.00, invoices from vendors not on the approved list, and requests "
-               "with no amount stop here. Nothing in this list has been executed.")
+    st.caption("Payments and refunds stop here when they are over 500.00, come from a vendor not on the approved "
+               "list, state no amount or one that cannot be read with certainty, state several different amounts, "
+               "or repeat an invoice or order that already has an action. Nothing in this list has been executed.")
     name = st.text_input("Your name (stored with each decision)", "Demo visitor", key="approver")
     for row in rows[:25]:
         with st.container(border=True):
             left, right = st.columns([4, 1])
             left.markdown(f"**{row['action_type']}** · {row['reason']}")
             left.caption(f"From {row['sender']} · {row['subject']}")
+            if row["same_as"]:
+                left.caption(f"Same invoice or order as: {row['same_as']}")
             left.code(json.dumps(json.loads(row["payload_json"]), indent=2), language="json")
             if right.button("Approve", key=f"approve_{row['id']}"):
                 store.decide(conn, row["id"], "approve", name or "Demo visitor")
@@ -105,7 +111,7 @@ with queue_tab:
     ).fetchall()
     if decided:
         st.subheader("Decisions")
-        st.dataframe([dict(r) for r in decided], hide_index=True, use_container_width=True)
+        st.dataframe([dict(r) for r in decided], hide_index=True, width="stretch")
 
 with records_tab:
     status = st.selectbox("Status", ["all", "processed", "quarantined", "ignored", "needs_review"], key="status_filter")
@@ -116,7 +122,7 @@ with records_tab:
         params = (status,)
     data = [dict(r) for r in conn.execute(sql + " ORDER BY message_id", params)]
     st.caption(f"{len(data)} record(s). route says what decided: rules, the injection guard, or the model.")
-    st.dataframe(data, hide_index=True, use_container_width=True)
+    st.dataframe(data, hide_index=True, width="stretch")
 
 with eval_tab:
     st.caption("Scored against the gold labels in data/emails.jsonl with the scripted provider.")

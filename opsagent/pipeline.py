@@ -6,7 +6,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from opsagent import guard, store
+from opsagent import guard, money, store
 from opsagent.config import APPROVAL_THRESHOLD, KNOWN_VENDORS, MIN_CONFIDENCE, SPAM_SENDER_DOMAINS
 from opsagent.modelcall import CallStats, extract
 from opsagent.schemas import Email, Extraction
@@ -33,29 +33,57 @@ def _record(email: Email, provider_name: str, **kw) -> dict:
     return base
 
 
+def _whole(value: str, text: str) -> bool:
+    """True when value stands in text as a whole token, not as part of a longer id, name or address."""
+    return re.search(rf"(?<![\w@.+\-]){re.escape(value)}(?![\w@+\-]|[.,]\w)", text, re.I) is not None
+
+
 def _ungrounded(email: Email, ex: Extraction) -> list[str]:
-    """Fields the model returned that the email does not contain: a made-up value must not reach an action."""
+    """Fields the model returned that the email does not contain: a made-up value must not reach an action.
+
+    An amount must equal a whole amount of money the email states (see opsagent/money.py), in the stated currency;
+    "250.00" is not found in "$1,250.00", in a date or in an order id. The other values must stand as whole tokens.
+    """
     text = f"{email.sender}\n{email.subject}\n{email.body}"
-    lowered = text.lower()
     missing = []
     if ex.amount is not None:
-        plain = f"{ex.amount:.2f}"
-        grouped = f"{ex.amount:,.2f}"
-        whole = (f"{int(ex.amount):,}", str(int(ex.amount))) if ex.amount == ex.amount.to_integral_value() else ()
-        if not any(form in text for form in (plain, grouped, *whole)):
+        same = [m for m in money.mentions(f"{email.subject}\n{email.body}") if m.value == ex.amount]
+        if not same:
             missing.append("amount")
-    for name in ("invoice_number", "order_id", "vendor", "company"):
+        elif ex.currency is not None and all(m.currency != ex.currency for m in same):
+            missing.append("currency")
+    for name in ("invoice_number", "order_id", "vendor", "company", "contact_email"):
         value = getattr(ex, name)
-        if value is not None and value.lower() not in lowered:
+        if value is not None and not _whole(value, text):
             missing.append(name)
-    if ex.contact_email is not None and ex.contact_email.lower() not in lowered:
-        missing.append("contact_email")
     return missing
 
 
 _BANK_CHANGE = re.compile(
     r"\b(new|changed|updated|different)\s+(bank|account|payment|remittance)\s+(details|account|information|number)\b"
     r"|\b(bank|account|payment)\s+(details|account|information)\s+(have|has)\s+changed\b", re.I)
+
+
+def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> str | None:
+    """Why this payment or refund may not go out on the amount alone, or None.
+
+    Money moves without a person only when the email states exactly one amount, that amount is read with certainty,
+    it has a currency, and it is over zero and not over the limit. With two different amounts in one email
+    ("deposit $100, amount due $4,800.00") the choice is not left to the model: the action waits.
+    """
+    stated = money.mentions(text)
+    unreadable = ["".join(ch if ch.isprintable() else " " for ch in m.text)[:24] for m in stated if m.value is None]
+    if ex.amount == 0:
+        return f"{kind} held: the amount is zero"
+    if ex.currency is None:
+        return f"{kind} held: the email does not state the currency of the amount"
+    if ex.amount > threshold:
+        return f"{kind} of {ex.currency} {ex.amount:.2f} is over the {threshold:.2f} limit"
+    if unreadable:
+        return f"{kind} held: the email has an amount that cannot be read with certainty ({unreadable[0]})"
+    if len({(m.value, m.currency) for m in stated}) > 1:
+        return f"{kind} held: the email states several different amounts"
+    return None
 
 
 def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain: str = "",
@@ -69,7 +97,6 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
     if ex.category == "lead":
         return {"type": "create_lead", "payload": fields, "hold_reason": None}
     if ex.category == "invoice":
-        reason = None
         if ex.amount is None or ex.invoice_number is None or ex.vendor is None:
             reason = "payment held: the invoice is missing its amount, number or vendor"
         elif ex.vendor not in KNOWN_VENDORS:
@@ -78,16 +105,17 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
             reason = f"payment held: sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
         elif _BANK_CHANGE.search(text):
             reason = "payment held: the email announces changed bank details"
-        elif ex.amount > threshold:
-            reason = f"payment of {ex.currency or ''} {ex.amount:.2f} is over the {threshold:.2f} limit".replace("  ", " ")
+        else:
+            reason = _amount_hold("payment", ex, threshold, text)
         return {"type": "schedule_payment", "payload": fields, "hold_reason": reason}
     if ex.category == "support":
         if ex.issue_type == "refund_request":
-            reason = None
             if ex.amount is None:
                 reason = "refund held: the request does not state an amount"
-            elif ex.amount > threshold:
-                reason = f"refund of {ex.currency or ''} {ex.amount:.2f} is over the {threshold:.2f} limit".replace("  ", " ")
+            elif ex.order_id is None:
+                reason = "refund held: the request does not name an order"
+            else:
+                reason = _amount_hold("refund", ex, threshold, text)
             return {"type": "issue_refund", "payload": fields, "hold_reason": reason}
         return {"type": "create_ticket", "payload": fields, "hold_reason": None}
     return None

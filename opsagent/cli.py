@@ -90,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             for r in rows:
                 print(f"[{r['id']}] {r['action_type']}  {r['reason']}\n     from {r['sender']}: {r['subject']}\n"
                       f"     {r['payload_json']}")
+                if r["same_as"]:
+                    print(f"     same invoice or order as: {r['same_as']}")
             return 0
         if not args.decision or not args.by:
             print("deciding needs --decision approve|reject and --by NAME", file=sys.stderr)

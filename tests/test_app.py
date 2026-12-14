@@ -1,4 +1,5 @@
 """Drives the Streamlit page headless: run the sample inbox, then approve and reject from the queue."""
+import json
 import sqlite3
 
 import pytest
@@ -37,3 +38,26 @@ def test_visitor_can_run_the_agent_and_decide_queued_actions():
                               " WHERE q.id IN (1, 2)").fetchall())
     assert decided == {1: "executed", 2: "rejected"}
     assert db.execute("SELECT decided_by FROM approval_queue WHERE id = 1").fetchone()[0] == "Demo visitor"
+
+
+def test_page_does_not_use_the_deprecated_width_argument():
+    assert "use_container_width" not in (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "streamlit>=1.49" in (ROOT / "requirements.txt").read_text(encoding="utf-8")
+
+
+def test_own_email_shows_what_was_stored_not_what_was_decided_before_the_write():
+    """A repeat of a small refund is held as a duplicate inside the write. The page must say so."""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+    at.text_area[0].set_value("Hello,\n\nMy order ORD-12345 arrived damaged. I would like a refund of $82.00.\n\n"
+                              "Thanks,\nSam Roe\nBuyer Ltd")
+    submit = next(b for b in at.button if b.label == "Process this email")
+    submit.click().run()
+    first = json.loads(at.json[0].value)
+    assert (first["action"], first["action_status"], first["held_because"]) == ("issue_refund", "executed", None)
+
+    next(b for b in at.button if b.label == "Process this email").click().run()
+    assert not at.exception
+    again = json.loads(at.json[0].value)
+    assert again["action_status"] == "pending_approval"
+    assert again["held_because"].startswith("refund held: possible duplicate")
+    assert metric(at, "Waiting for approval") == "1"

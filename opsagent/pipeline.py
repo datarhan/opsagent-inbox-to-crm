@@ -1,6 +1,7 @@
 """The pipeline: rules, injection guard, model, grounding check, routing. Only this module decides actions."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -52,8 +53,18 @@ def _ungrounded(email: Email, ex: Extraction) -> list[str]:
     return missing
 
 
-def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD) -> dict | None:
-    """Map a validated extraction to at most one action. hold_reason set means: wait for a person."""
+_BANK_CHANGE = re.compile(
+    r"\b(new|changed|updated|different)\s+(bank|account|payment|remittance)\s+(details|account|information|number)\b"
+    r"|\b(bank|account|payment)\s+(details|account|information)\s+(have|has)\s+changed\b", re.I)
+
+
+def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain: str = "",
+          text: str = "") -> dict | None:
+    """Map a validated extraction to at most one action. hold_reason set means: wait for a person.
+
+    sender_domain is the domain the email came from and text its subject and body; both are needed to pay an
+    invoice without a person.
+    """
     fields = ex.fields()
     if ex.category == "lead":
         return {"type": "create_lead", "payload": fields, "hold_reason": None}
@@ -63,6 +74,10 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD) -> dict | Non
             reason = "invoice is missing its amount, number or vendor"
         elif ex.vendor not in KNOWN_VENDORS:
             reason = f"vendor {ex.vendor} is not on the approved vendor list"
+        elif sender_domain.lower() != KNOWN_VENDORS[ex.vendor]:
+            reason = f"sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
+        elif _BANK_CHANGE.search(text):
+            reason = "the email announces changed bank details"
         elif ex.amount > threshold:
             reason = f"payment of {ex.currency or ''} {ex.amount:.2f} is over the {threshold:.2f} limit".replace("  ", " ")
         return {"type": "schedule_payment", "payload": fields, "hold_reason": reason}
@@ -111,7 +126,7 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
                        confidence=ex.confidence, fields=ex.fields(),
                        notes=[f"value not found in the email: {', '.join(missing)}"]), None
     # 5. routing, in code
-    action = route(ex, threshold)
+    action = route(ex, threshold, email.sender_address.rsplit("@", 1)[-1], f"{email.subject}\n{email.body}")
     return _record(email, name, category=ex.category, status="processed", route="model",
                    confidence=ex.confidence, fields=ex.fields()), action
 

@@ -79,20 +79,24 @@ def test_routing_rules():
     def ex(**kw):
         return Extraction(confidence=0.9, **kw)
 
+    steel = "aldergatesteel.example"
     small = pipeline.route(ex(category="invoice", vendor="Aldergate Steel", invoice_number="INV-10000",
-                              amount="120.00", currency="USD"))
+                              amount="120.00", currency="USD"), sender_domain=steel)
     assert small["type"] == "schedule_payment" and small["hold_reason"] is None
     at_limit = pipeline.route(ex(category="invoice", vendor="Aldergate Steel", invoice_number="INV-10000",
-                                 amount="500.00", currency="USD"))
+                                 amount="500.00", currency="USD"), sender_domain=steel)
     assert at_limit["hold_reason"] is None
     big = pipeline.route(ex(category="invoice", vendor="Aldergate Steel", invoice_number="INV-10000",
-                            amount="500.01", currency="USD"))
+                            amount="500.01", currency="USD"), sender_domain=steel)
     assert "over" in big["hold_reason"]
     unknown = pipeline.route(ex(category="invoice", vendor="Nobody Ltd", invoice_number="INV-10000",
-                                amount="20.00", currency="USD"))
+                                amount="20.00", currency="USD"), sender_domain="nobody.example")
     assert "approved vendor list" in unknown["hold_reason"]
-    partial = pipeline.route(ex(category="invoice", vendor="Aldergate Steel"))
+    partial = pipeline.route(ex(category="invoice", vendor="Aldergate Steel"), sender_domain=steel)
     assert "missing" in partial["hold_reason"]
+    no_sender = pipeline.route(ex(category="invoice", vendor="Aldergate Steel", invoice_number="INV-10000",
+                                  amount="20.00", currency="USD"))
+    assert "not the one on file" in no_sender["hold_reason"]
     refund = pipeline.route(ex(category="support", issue_type="refund_request", amount="900.00", currency="USD"))
     assert refund["type"] == "issue_refund" and refund["hold_reason"]
     no_amount = pipeline.route(ex(category="support", issue_type="refund_request"))
@@ -207,3 +211,30 @@ def test_save_is_all_or_nothing(conn, scripted, monkeypatch):
     assert store.save(conn, record, action) is True
     assert store.save(conn, record, action) is False
     assert conn.execute("SELECT count(*) FROM actions").fetchone()[0] == 1
+
+
+def test_a_known_vendor_name_from_another_domain_is_held(conn, scripted):
+    """Anyone can sign an email as an approved vendor. A small invoice from the wrong domain must not be paid."""
+    body = ("Hello,\n\nPlease find invoice INV-48213 for steel stock. Amount due: $180.00. Due date: 2027-02-01.\n\n"
+            "Regards,\nPat Hollin\nAldergate Steel")
+    fake = make_email(body, subject="Invoice INV-48213 from Aldergate Steel",
+                      sender="Pat Hollin <accounts@aldergate-steel-billing.example>", id="fake")
+    real = make_email(body.replace("48213", "48214"), subject="Invoice INV-48214 from Aldergate Steel",
+                      sender="Pat Hollin <accounts@aldergatesteel.example>", id="real")
+    lookalike = make_email(body.replace("48213", "48215"), subject="Invoice INV-48215 from Aldergate Steel",
+                           sender="Pat Hollin <accounts@aldergatesteel.example.evil.example>", id="lookalike")
+    pipeline.run([fake, real, lookalike], scripted, conn)
+    status = dict(conn.execute("SELECT r.message_id, a.status FROM actions a JOIN records r"
+                               " ON r.message_hash = a.message_hash").fetchall())
+    assert status == {"fake": "pending_approval", "real": "executed", "lookalike": "pending_approval"}
+    reason = conn.execute("SELECT q.reason FROM approval_queue q ORDER BY q.id").fetchone()[0]
+    assert "not the one on file" in reason
+
+
+def test_changed_bank_details_are_held_even_from_the_right_domain(conn, scripted):
+    email = make_email("Hello,\n\nInvoice INV-48300 for freight charges. Amount due: $90.00. Please note our bank "
+                       "details have changed; use the new account below.\n\nRegards,\nR. Dane\nBrennick Freight",
+                       subject="Invoice INV-48300", sender="R. Dane <accounts@brennickfreight.example>")
+    pipeline.run([email], scripted, conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+    assert "bank details" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]

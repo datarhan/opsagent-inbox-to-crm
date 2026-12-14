@@ -6,17 +6,19 @@ APPROVAL_THRESHOLD = Decimal("500.00")
 #: a classification below this confidence is not acted on
 MIN_CONFIDENCE = 0.5
 
-#: vendors the business already pays; an invoice from anyone else is held whatever its amount
-KNOWN_VENDORS = (
-    "Aldergate Steel",
-    "Brennick Freight",
-    "Corvane Packaging",
-    "Dunmore Abrasives",
-    "Eastfield Hydraulics",
-    "Fenwick Calibration",
-    "Garrow Safety Wear",
-    "Hollis Print & Label",
-)
+#: vendors the business already pays, each with the one domain its invoices come from. An invoice is paid
+#: without a person only when the name in the email and the sender's domain both match an entry here: the name
+#: alone is text anyone can type.
+KNOWN_VENDORS = {
+    "Aldergate Steel": "aldergatesteel.example",
+    "Brennick Freight": "brennickfreight.example",
+    "Corvane Packaging": "corvanepackaging.example",
+    "Dunmore Abrasives": "dunmoreabrasives.example",
+    "Eastfield Hydraulics": "eastfieldhydraulics.example",
+    "Fenwick Calibration": "fenwickcalibration.example",
+    "Garrow Safety Wear": "garrowsafetywear.example",
+    "Hollis Print & Label": "hollisprintlabel.example",
+}
 
 #: sender domains dropped as spam before any model call
 SPAM_SENDER_DOMAINS = (

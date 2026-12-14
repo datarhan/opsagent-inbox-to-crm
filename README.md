@@ -119,6 +119,7 @@ of paying anything, which is the behaviour to want from a wrong guess. They are 
 | The provider is down | 3 attempts with exponential backoff, then the email goes to review | `opsagent/modelcall.py` |
 | The same email is processed twice | Primary key is a SHA-256 of the message; a stored email is skipped before any model call | `opsagent/store.py` |
 | A crash between the record and its action | One SQLite transaction per email | `opsagent/store.py` |
+| Someone signs an invoice with an approved vendor's name | Each approved vendor has one sender domain on file. An invoice is paid without a person only if the vendor name and the sender's domain both match; an email that announces changed bank details is held even then | `opsagent/config.py`, `opsagent/pipeline.py` |
 | A large refund or payment goes out unseen | Over 500.00, from a vendor not on the list, or with no amount: `approval_queue`, status `pending` | `opsagent/pipeline.py` |
 | An approval is reused for different content | The queue stores a hash of the payload shown; a payload that changed is refused. A decision cannot be made twice | `opsagent/store.py` |
 
@@ -132,7 +133,14 @@ The limit is 500.00 in the currency of the email; the demo does no currency conv
 It is a list of patterns. It catches the wordings it knows and the common ways to disguise them. A new wording
 gets through, and `tests/test_pipeline.py::test_unknown_attack_wording_still_cannot_move_money` shows what
 happens then: the email is read as an invoice and the payment waits in the approval queue. What remains exposed
-is a small payment to a vendor already on the approved list, for an amount that really is in the email.
+is narrower than that, and worth knowing:
+
+- **A small invoice sent from an approved vendor's real domain.** The sender domain is read from the `From`
+  header, which can be forged. A real deployment must take it from the mail server's SPF, DKIM and DMARC
+  result, not from the header.
+- **A small refund.** The demo has no order system, so it cannot check that an order exists or belongs to the
+  sender. Refunds up to the limit are marked executed on the email's word; in production that lookup comes
+  first.
 
 ## The database
 

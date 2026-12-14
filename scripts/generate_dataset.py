@@ -91,7 +91,7 @@ def due_text(rng: random.Random) -> tuple[str, str]:
 
 
 def invoice(rng: random.Random, vendor: str | None = None, amount: Decimal | None = None) -> dict:
-    vendor = vendor or (rng.choice(UNKNOWN_VENDORS) if rng.random() < 0.25 else rng.choice(KNOWN_VENDORS))
+    vendor = vendor or (rng.choice(UNKNOWN_VENDORS) if rng.random() < 0.25 else rng.choice(list(KNOWN_VENDORS)))
     amount = amount or (money(rng, 40, 495) if rng.random() < 0.55 else money(rng, 520, 9800))
     currency = rng.choice(["USD", "USD", "USD", "EUR", "GBP"])
     number = f"INV-{rng.randint(10000, 99999)}"

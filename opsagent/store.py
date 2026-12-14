@@ -54,8 +54,9 @@ CREATE TABLE IF NOT EXISTS approval_queue (
 """
 
 
-#: stored in PRAGMA user_version once the migration below has run
-SCHEMA_VERSION = 1
+#: stored in PRAGMA user_version once the migration below has run. Raise it whenever dedup_key or _normal changes:
+#: every stored key is then rebuilt, so that old and new keys always follow the same rule.
+SCHEMA_VERSION = 2
 
 
 class ApprovalError(Exception):
@@ -83,8 +84,8 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring a database from before the duplicate check up to date: add actions.dedup_key and fill it for every
-    payment and refund already stored, so that a repeat of an invoice paid earlier is still recognised.
+    """Bring a database from before the duplicate check up to date: add actions.dedup_key and (re)build it for
+    every payment and refund already stored, so that a repeat of an invoice paid earlier is still recognised.
 
     One transaction: after a crash the database is as it was, never with the column present and keys missing.
     The version is read again under the write lock, so a second process that opens the same file at the same
@@ -95,7 +96,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
             if "dedup_key" not in [row["name"] for row in conn.execute("PRAGMA table_info(actions)")]:
                 conn.execute("ALTER TABLE actions ADD COLUMN dedup_key TEXT")
-            rows = conn.execute("SELECT id, action_type, payload_json FROM actions WHERE dedup_key IS NULL").fetchall()
+            rows = conn.execute("SELECT id, action_type, payload_json FROM actions").fetchall()
             for row in rows:
                 conn.execute("UPDATE actions SET dedup_key = ? WHERE id = ?",
                              (dedup_key(row["action_type"], json.loads(row["payload_json"])), row["id"]))

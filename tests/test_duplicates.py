@@ -166,6 +166,23 @@ def test_rows_from_before_the_check_get_their_key_so_a_repeat_is_held(tmp_path, 
     assert [r[0] for r in store.connect(db).execute("SELECT dedup_key FROM actions ORDER BY id")][:3] == keys
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_keys_made_by_an_earlier_rule_are_rebuilt_so_a_repeat_is_held(tmp_path, scripted, version):
+    """The first rule kept leading zeros. A key it stored must not survive, or INV-48213 would be paid again."""
+    db = tmp_path / "old.db"
+    old_database(db, with_column=True)
+    raw = sqlite3.connect(db)
+    raw.execute("UPDATE actions SET payload_json = replace(payload_json, 'INV-48213', 'INV-048213'),"
+                " dedup_key = 'payment:aldergatesteel:inv048213' WHERE message_hash = 'h1'")
+    raw.execute(f"PRAGMA user_version = {version}")
+    raw.commit()
+    raw.close()
+    conn = store.connect(db)
+    pipeline.run([invoice("again")], scripted, conn)
+    assert statuses(conn)["again"] == "pending_approval"
+    assert "old-invoice" in reason_for(conn, "again")
+
+
 def test_a_crash_during_the_migration_leaves_the_old_database_as_it_was(tmp_path, monkeypatch):
     db = tmp_path / "old.db"
     old_database(db)

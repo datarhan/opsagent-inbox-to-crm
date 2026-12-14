@@ -184,11 +184,11 @@ def test_the_same_amount_stated_twice_is_one_amount(conn, scripted):
 
 @pytest.mark.parametrize("change,word", [({"currency": None}, "currency"), ({"amount": 0}, "zero")])
 def test_no_currency_or_a_zero_amount_waits_for_a_person(change, word):
-    base = {"category": "invoice", "confidence": 0.9, "vendor": "Aldergate Steel", "invoice_number": "INV-1",
+    base = {"category": "invoice", "confidence": 0.9, "vendor": "Aldergate Steel", "invoice_number": "INV-10000",
             "amount": "20.00", "currency": "USD", **change}
     paid = pipeline.route(pipeline.Extraction(**base), sender_domain="aldergatesteel.example")
     assert paid["hold_reason"].startswith("payment held") and word in paid["hold_reason"]
-    back = pipeline.route(pipeline.Extraction(**{"category": "support", "confidence": 0.9, "order_id": "ORD-1",
+    back = pipeline.route(pipeline.Extraction(**{"category": "support", "confidence": 0.9, "order_id": "ORD-10000",
                           "issue_type": "refund_request", "amount": "20.00", "currency": "USD", **change}))
     assert back["hold_reason"].startswith("refund held") and word in back["hold_reason"]
 

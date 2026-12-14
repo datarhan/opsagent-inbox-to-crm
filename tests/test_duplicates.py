@@ -2,7 +2,7 @@
 import sqlite3
 
 import pytest
-from conftest import make_email
+from conftest import FixedProvider, make_email
 
 from opsagent import pipeline, store
 from opsagent.cli import main
@@ -125,3 +125,134 @@ def test_a_database_from_before_the_duplicate_check_still_opens(tmp_path, script
     conn = store.connect(db)
     pipeline.run([invoice("first"), invoice("again")], scripted, conn)
     assert statuses(conn) == {"first": "executed", "again": "pending_approval"}
+
+
+OLD_SCHEMA = store.SCHEMA.replace(
+    "    dedup_key    TEXT,                   -- same invoice or same order, in a normalised form\n", "")
+
+
+def old_database(path, with_column: bool = False):
+    """A database as an earlier version left it: one paid invoice and one refund, no keys."""
+    old = sqlite3.connect(path)
+    old.executescript(store.SCHEMA if with_column else OLD_SCHEMA)
+    assert ("dedup_key" in [r[1] for r in old.execute("PRAGMA table_info(actions)")]) is with_column
+    rows = (("h1", "old-invoice", "schedule_payment", '{"amount": "180.00", "currency": "USD", "invoice_number": '
+             '"INV-48213", "vendor": "Aldergate Steel"}'),
+            ("h2", "old-refund", "issue_refund", '{"amount": "80.00", "currency": "USD", "order_id": "ORD-12345"}'),
+            ("h3", "old-lead", "create_lead", '{"company": "Buyer Ltd"}'))
+    for digest, mid, kind, payload in rows:
+        old.execute("INSERT INTO records VALUES (?,?,'','s','s','invoice','processed','model',0.9,'{}','[]','t','')",
+                    (digest, mid))
+        old.execute("INSERT INTO actions (message_hash, action_type, payload_json, payload_hash, status, created_at)"
+                    " VALUES (?,?,?,'x','executed','')", (digest, kind, payload))
+    old.commit()
+    old.close()
+
+
+@pytest.mark.parametrize("with_column", [False, True])
+def test_rows_from_before_the_check_get_their_key_so_a_repeat_is_held(tmp_path, scripted, with_column):
+    """with_column: a database the first version of the check opened, which added the column and filled nothing."""
+    db = tmp_path / "old.db"
+    old_database(db, with_column)
+    conn = store.connect(db)
+    keys = [r[0] for r in conn.execute("SELECT dedup_key FROM actions ORDER BY id")]
+    assert keys == [store.dedup_key("schedule_payment", {"vendor": "Aldergate Steel", "invoice_number": "INV-48213"}),
+                    store.dedup_key("issue_refund", {"order_id": "ORD-12345"}), None]
+    pipeline.run([invoice("again"), refund("again-refund"), invoice("new", number="INV-48214")], scripted, conn)
+    assert statuses(conn) == {"old-invoice": "executed", "old-refund": "executed", "old-lead": "executed",
+                              "again": "pending_approval", "again-refund": "pending_approval", "new": "executed"}
+    assert "old-invoice" in reason_for(conn, "again") and "old-refund" in reason_for(conn, "again-refund")
+    conn.close()
+    assert [r[0] for r in store.connect(db).execute("SELECT dedup_key FROM actions ORDER BY id")][:3] == keys
+
+
+def test_a_crash_during_the_migration_leaves_the_old_database_as_it_was(tmp_path, monkeypatch):
+    db = tmp_path / "old.db"
+    old_database(db)
+    real = store.dedup_key
+
+    def crash_on_the_refund(action_type, payload):
+        if action_type == "issue_refund":
+            raise RuntimeError("power cut")
+        return real(action_type, payload)
+
+    monkeypatch.setattr(store, "dedup_key", crash_on_the_refund)
+    with pytest.raises(RuntimeError):
+        store.connect(db)
+    raw = sqlite3.connect(db)
+    assert "dedup_key" not in [r[1] for r in raw.execute("PRAGMA table_info(actions)")]
+    raw.close()
+    monkeypatch.undo()
+    conn = store.connect(db)
+    assert conn.execute("SELECT count(*) FROM actions WHERE dedup_key IS NOT NULL").fetchone()[0] == 2
+
+
+def test_two_processes_can_open_an_old_database_at_once(tmp_path):
+    import threading
+    db = tmp_path / "old.db"
+    old_database(db)
+    barrier, errors = threading.Barrier(6), []
+
+    def open_it():
+        try:
+            barrier.wait()
+            store.connect(db).close()
+        except Exception as exc:  # collected for the assert below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=open_it) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+    raw = sqlite3.connect(db)
+    assert [r[1] for r in raw.execute("PRAGMA table_info(actions)")].count("dedup_key") == 1
+    assert raw.execute("SELECT count(*) FROM actions WHERE dedup_key IS NOT NULL").fetchone()[0] == 2
+
+
+VARIANTS = ["48213", "#48213", "ord-48213", "Ord-48213", "ORD 48213", "ORD48213", "ORD-４８２１３", "ORD-٤٨٢١٣",
+            "ORD-048213", "ORD-4821", "ORD–48213", "ORD-48213-A", "order 48213"]
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_an_order_id_in_another_form_never_refunds_unattended(conn, scripted, variant):
+    """Whatever form a model returns the id in, it cannot both miss the duplicate match and execute."""
+    pipeline.run([refund("first", order="ORD-48213")], scripted, conn)
+    email = make_email(f"Hello,\n\nPlease refund $80.00 for {variant} today.\n\nThanks,\nSam", subject="Refund", id="again")
+    reply = {"category": "support", "confidence": 0.9, "issue_type": "refund_request", "order_id": variant,
+             "amount": 80.00, "currency": "USD"}
+    pipeline.run([email], FixedProvider(reply), conn)
+    assert conn.execute("SELECT count(*) FROM actions WHERE status = 'executed'").fetchone()[0] == 1
+    row = conn.execute("SELECT a.status, q.reason FROM actions a JOIN records r ON r.message_hash = a.message_hash"
+                       " LEFT JOIN approval_queue q ON q.action_id = a.id WHERE r.message_id = 'again'").fetchone()
+    assert row is None or (row["status"] == "pending_approval" and row["reason"].startswith("refund held")), dict(row)
+
+
+@pytest.mark.parametrize("variant", ["48213", "#48213", "inv-48213", "inv 48213", "INV48213", "INV-４８２１３",
+                                     "INV-482", "INV-4821300", "Invoice 48213"])
+def test_an_invoice_number_in_another_form_never_pays_unattended(conn, scripted, variant):
+    pipeline.run([invoice("first")], scripted, conn)
+    email = make_email(f"Hello,\n\nReminder for {variant}. Amount due: $180.00.\n\nRegards,\nPat Hollin\nAldergate Steel",
+                       subject="Reminder", sender=STEEL, id="again")
+    reply = {"category": "invoice", "confidence": 0.9, "vendor": "Aldergate Steel", "invoice_number": variant,
+             "amount": 180.00, "currency": "USD"}
+    pipeline.run([email], FixedProvider(reply), conn)
+    assert statuses(conn) == {"first": "executed", "again": "pending_approval"}
+    assert reason_for(conn, "again").startswith("payment held")
+
+
+def test_variants_that_differ_only_in_case_spacing_or_digit_script_still_match_as_duplicates():
+    key = store.dedup_key("issue_refund", {"order_id": "ORD-48213"})
+    for variant in ("ord-48213", "ORD 48213", "ORD48213", "ORD-４８２１３", "ORD-٤٨٢١٣", "ORD-048213", " Ord_48213 "):
+        assert store.dedup_key("issue_refund", {"order_id": variant}) == key, variant
+    assert store.dedup_key("issue_refund", {"order_id": "ORD-48214"}) != key
+
+
+def test_the_id_formats_are_defined_once(scripted):
+    from opsagent import config
+    from opsagent.providers import scripted as sp
+    assert config.INVOICE_NUMBER_FORMAT in sp._INVOICE_NO.pattern and config.ORDER_ID_FORMAT in sp._ORDER_ID.pattern
+    ok = pipeline.Extraction(category="support", confidence=0.9, issue_type="refund_request", order_id="ORD-48213",
+                             amount="80.00", currency="USD")
+    assert pipeline.route(ok)["hold_reason"] is None
+    bad = ok.model_copy(update={"order_id": "48213"})
+    assert pipeline.route(bad)["hold_reason"].startswith("refund held") and "form" in pipeline.route(bad)["hold_reason"]

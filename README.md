@@ -125,7 +125,9 @@ comes from a fixed seed, and adding cases would have meant replacing existing em
 | The model invents a value | The amount must equal a whole amount of money the email states, with the same currency: 250.00 is not found in `$1,250.00`, in a date or in an order id. Invoice number, order id, vendor, company and contact address must stand in the email as whole tokens: `INV-1234` is not found in `INV-12345`. Otherwise the record goes to review with no action | `opsagent/pipeline.py`, `opsagent/money.py` |
 | An amount is written in a way the code does not read | Read: plain digits (`4800`, `4800.00`) and comma-grouped thousands (`4,800.00`), with no decimals or exactly two, next to USD, EUR, GBP, $, € or £. Recognised as money but not read, so the payment or refund waits for a person: other number formats (`$1.250,00`, `$1 250.00`, `$1,25`, `$5k`, `-$50.00`), an amount in parentheses (`($300.00)`, accounting notation for a credit), other currencies as code, symbol or word (`CHF 4,800.00`, `¥48000`, `4800 dollars`), and a number with no currency right after an amount label (`amount due: 4,800.00`). A number is never cut down to the part that happens to parse | `opsagent/money.py`, `opsagent/pipeline.py` |
 | The email states two amounts and the model picks the small one | A payment or refund goes out without a person only when the email states exactly one amount. Two different amounts ("deposit $100, amount due $4,800.00"), or one that is recognised but not read ("$100 deposit, balance CHF 4,800"), hold it whatever the model returned | `opsagent/pipeline.py` |
-| The same invoice is sent again, or one order is refunded twice | A payment for a vendor and invoice number, or a refund for an order id, that already has an action (executed, waiting or rejected) is held as a possible duplicate. Numbers are compared without case, spacing and punctuation. The check runs inside the write transaction. A person can still approve it; the queue shows the other messages for the same invoice or order and their current status | `opsagent/store.py` |
+| The same invoice is sent again, or one order is refunded twice | A payment for a vendor and invoice number, or a refund for an order id, that already has an action (executed, waiting or rejected) is held as a possible duplicate. Ids are compared without case, spacing, punctuation and leading zeros, with any digits turned into 0-9. The check runs inside the write transaction. A person can still approve it; the queue shows the other messages for the same invoice or order and their current status | `opsagent/store.py` |
+| The same order is written another way (`48213`, `#48213`, `ord 48213`) and slips past the duplicate check | Money moves without a person only when the invoice number is exactly `INV-` plus 4 to 6 digits and the order id exactly `ORD-` plus 5 digits (capitals, digits 0-9). Any other form is held, so two unattended actions for one id always have the same key. The two formats are set once in `opsagent/config.py` | `opsagent/config.py`, `opsagent/pipeline.py` |
+| A database from before the duplicate check | On opening, the key column is added and filled for every stored payment and refund in one transaction, so a repeat of an invoice paid earlier is held. A crash leaves the database as it was; a second process opening it at the same time waits and finds the work done | `opsagent/store.py` |
 | The model returns invalid output | Pydantic schema, at most 2 repair tries, then the email goes to review | `opsagent/modelcall.py` |
 | The provider is down | 3 attempts with exponential backoff, then the email goes to review | `opsagent/modelcall.py` |
 | The same email is processed twice | Primary key is a SHA-256 of the message; a stored email is skipped before any model call | `opsagent/store.py` |
@@ -166,8 +168,13 @@ is narrower than that, and worth knowing:
   but "($50.00)" waits, as do "$50.00 2 weeks ago", an invoice that mentions "120 pounds" as a weight without
   "of", or "CAD 3" for a drawing. They wait for a person; nothing is lost.
 - **A duplicate under a different number.** The duplicate check compares vendor and invoice number, or the
-  order id. The same invoice re-sent with a changed number, or with no number, is not recognised as a
-  duplicate (with no number it is held anyway). Rows written before the check existed have no key.
+  order id. The same invoice re-sent with a different number that is itself in the expected form (a typo, or a
+  new number for the same goods), or from the same vendor under a differently spelled name, is not recognised
+  as a duplicate. An invoice with no number, or with a number in another form, is held anyway. A database made
+  before the check gets its keys when it is first opened; a stored payment whose old row has no vendor or no
+  invoice number cannot get one.
+- **Your own id formats.** `INV-` plus 4 to 6 digits and `ORD-` plus 5 digits are the demo business's formats.
+  A vendor that numbers invoices differently is never paid unattended until `opsagent/config.py` is changed.
 
 ## The database
 
@@ -189,13 +196,14 @@ Only refunds and payments are ever queued, and a row is queued for one of these 
 | The refund request or the invoice states no amount, or the model returned none (the scripted provider returns none for an amount it cannot read) | empty | 4 |
 | The email has an amount that is not read with certainty (format, parentheses, another currency, no currency), or states several different amounts | the one the model returned, under the limit | 0 |
 | The amount is zero, has no currency, or the refund names no order | any | 0 |
+| The invoice number or the order id is not in the expected form (`INV-12345`, `ORD-12345`) | any | 0 |
 | The email announces changed bank details | any | 0 |
 | Possible duplicate: the vendor and invoice number, or the order id, already has an action | any | 0 |
 <!-- queue:end -->
 
-That is the 35 rows the sample inbox queues. A row is counted under the first reason the code finds: vendor
-before amount, and "over the limit" before the other amount reasons. A duplicate that is also held for another
-reason keeps that reason and has "possible duplicate" added to it. The four reasons with 0 do not occur in the
+That is the 35 rows the sample inbox queues. A row is counted under the first reason the code finds: vendor,
+then the form of the id, then the amount, and "over the limit" before the other amount reasons. A duplicate that is also held for another
+reason keeps that reason and has "possible duplicate" added to it. The five reasons with 0 do not occur in the
 sample inbox; tests cover them. So a queued row can have a small amount or none: the limit is one reason to
 hold, not the only one. Every refund or payment over the limit is in the queue; none is executed without a
 decision. `actions.status` for a queued row is `pending_approval` until a person decides.

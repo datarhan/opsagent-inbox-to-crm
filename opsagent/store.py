@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,6 +54,10 @@ CREATE TABLE IF NOT EXISTS approval_queue (
 """
 
 
+#: stored in PRAGMA user_version once the migration below has run
+SCHEMA_VERSION = 1
+
+
 class ApprovalError(Exception):
     pass
 
@@ -72,20 +77,49 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
-    if "dedup_key" not in [row["name"] for row in conn.execute("PRAGMA table_info(actions)")]:
-        conn.execute("ALTER TABLE actions ADD COLUMN dedup_key TEXT")  # a database made before the duplicate check
-    conn.execute("CREATE INDEX IF NOT EXISTS actions_dedup_key ON actions (dedup_key)")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        _migrate(conn)
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring a database from before the duplicate check up to date: add actions.dedup_key and fill it for every
+    payment and refund already stored, so that a repeat of an invoice paid earlier is still recognised.
+
+    One transaction: after a crash the database is as it was, never with the column present and keys missing.
+    The version is read again under the write lock, so a second process that opens the same file at the same
+    moment waits, then finds the work done.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            if "dedup_key" not in [row["name"] for row in conn.execute("PRAGMA table_info(actions)")]:
+                conn.execute("ALTER TABLE actions ADD COLUMN dedup_key TEXT")
+            rows = conn.execute("SELECT id, action_type, payload_json FROM actions WHERE dedup_key IS NULL").fetchall()
+            for row in rows:
+                conn.execute("UPDATE actions SET dedup_key = ? WHERE id = ?",
+                             (dedup_key(row["action_type"], json.loads(row["payload_json"])), row["id"]))
+            conn.execute("CREATE INDEX IF NOT EXISTS actions_dedup_key ON actions (dedup_key)")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def _normal(value) -> str:
-    return re.sub(r"[\W_]+", "", str(value)).casefold() or str(value).casefold()
+    """Lower case, ASCII digits, no spacing or punctuation, no leading zeros: one invoice or order, one key."""
+    text = "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in unicodedata.normalize("NFKC", str(value)))
+    text = re.sub(r"[\W_]+", "", text).casefold() or text.casefold()
+    return re.sub(r"(?<![0-9])0+(?=[0-9])", "", text)
 
 
 def dedup_key(action_type: str, payload: dict) -> str | None:
     """What makes two payments, or two refunds, the same one: vendor and invoice number, or the order id.
 
-    Case, spacing and punctuation are ignored, so "INV-48213" and "inv 48213" are one invoice.
+    Case, spacing, punctuation, the script of the digits and leading zeros are ignored, so "INV-48213",
+    "inv 48213" and "INV-048213" are one invoice. Other spellings ("48213", "#48213") get another key; the
+    pipeline holds every id that is not in the canonical form, so those cannot execute unattended either.
     """
     if action_type == "schedule_payment" and payload.get("vendor") and payload.get("invoice_number"):
         return f"payment:{_normal(payload['vendor'])}:{_normal(payload['invoice_number'])}"

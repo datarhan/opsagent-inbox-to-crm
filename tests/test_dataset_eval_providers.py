@@ -71,6 +71,7 @@ def test_readme_queue_counts_match_a_fresh_run(conn, scripted):
             ("states no amount", "missing its amount", "does not state an amount"),
             ("not read with certainty", "cannot be read", "several different"),
             ("is zero", "is zero", "currency", "does not name an order"),
+            ("not in the expected form", "not in the expected form"),
             ("changed bank details", "changed bank details"), ("Possible duplicate", "possible duplicate"))
     counts = Counter()
     for reason, in conn.execute("SELECT reason FROM approval_queue"):

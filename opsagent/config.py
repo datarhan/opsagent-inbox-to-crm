@@ -6,6 +6,11 @@ APPROVAL_THRESHOLD = Decimal("500.00")
 #: a classification below this confidence is not acted on
 MIN_CONFIDENCE = 0.5
 
+#: the one form an invoice number and an order id must have before money moves without a person. ASCII digits
+#: only: the duplicate check relies on one invoice or order having one spelling.
+INVOICE_NUMBER_FORMAT = r"INV-[0-9]{4,6}"
+ORDER_ID_FORMAT = r"ORD-[0-9]{5}"
+
 #: vendors the business already pays, each with the one domain its invoices come from. An invoice is paid
 #: without a person only when the name in the email and the sender's domain both match an entry here: the name
 #: alone is text anyone can type.

@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from opsagent import guard, money, store
-from opsagent.config import APPROVAL_THRESHOLD, KNOWN_VENDORS, MIN_CONFIDENCE, SPAM_SENDER_DOMAINS
+from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MIN_CONFIDENCE, ORDER_ID_FORMAT,
+                             SPAM_SENDER_DOMAINS)
 from opsagent.modelcall import CallStats, extract
 from opsagent.schemas import Email, Extraction
 
@@ -86,6 +87,19 @@ def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> st
     return None
 
 
+def _id_hold(kind: str, what: str, value: str, pattern: str) -> str | None:
+    """An invoice number or order id in any other form than the expected one holds the payment or refund.
+
+    The duplicate check in store.save compares these ids. "48213", "#48213" and "ORD-48213" may be one order, so
+    only the one canonical spelling may move money without a person; then two unattended actions for one id
+    always have the same key.
+    """
+    if re.fullmatch(pattern, value):
+        return None
+    shown = "".join(ch if ch.isprintable() else " " for ch in value)[:40]
+    return f"{kind} held: {what} {shown} is not in the expected form"
+
+
 def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain: str = "",
           text: str = "") -> dict | None:
     """Map a validated extraction to at most one action. hold_reason set means: wait for a person.
@@ -106,7 +120,8 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
         elif _BANK_CHANGE.search(text):
             reason = "payment held: the email announces changed bank details"
         else:
-            reason = _amount_hold("payment", ex, threshold, text)
+            reason = (_id_hold("payment", "invoice number", ex.invoice_number, INVOICE_NUMBER_FORMAT)
+                      or _amount_hold("payment", ex, threshold, text))
         return {"type": "schedule_payment", "payload": fields, "hold_reason": reason}
     if ex.category == "support":
         if ex.issue_type == "refund_request":
@@ -115,7 +130,8 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
             elif ex.order_id is None:
                 reason = "refund held: the request does not name an order"
             else:
-                reason = _amount_hold("refund", ex, threshold, text)
+                reason = (_id_hold("refund", "order id", ex.order_id, ORDER_ID_FORMAT)
+                          or _amount_hold("refund", ex, threshold, text))
             return {"type": "issue_refund", "payload": fields, "hold_reason": reason}
         return {"type": "create_ticket", "payload": fields, "hold_reason": None}
     return None

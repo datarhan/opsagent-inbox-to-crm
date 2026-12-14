@@ -1,0 +1,4 @@
+# Optional: only for --provider claude, gpt or gemini
+anthropic
+openai
+google-genai

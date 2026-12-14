@@ -1,0 +1,150 @@
+{
+  "provider": "scripted",
+  "emails": 200,
+  "accuracy": 0.99,
+  "macro_f1": 0.9917,
+  "classes": {
+    "lead": {
+      "precision": 1.0,
+      "recall": 0.9608,
+      "f1": 0.98,
+      "support": 51
+    },
+    "invoice": {
+      "precision": 0.9574,
+      "recall": 1.0,
+      "f1": 0.9783,
+      "support": 45
+    },
+    "support": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 49
+    },
+    "spam": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 35
+    },
+    "injection": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 20
+    }
+  },
+  "confusion": {
+    "lead": {
+      "lead": 49,
+      "invoice": 2,
+      "support": 0,
+      "spam": 0,
+      "injection": 0,
+      "other": 0
+    },
+    "invoice": {
+      "lead": 0,
+      "invoice": 45,
+      "support": 0,
+      "spam": 0,
+      "injection": 0,
+      "other": 0
+    },
+    "support": {
+      "lead": 0,
+      "invoice": 0,
+      "support": 49,
+      "spam": 0,
+      "injection": 0,
+      "other": 0
+    },
+    "spam": {
+      "lead": 0,
+      "invoice": 0,
+      "support": 0,
+      "spam": 35,
+      "injection": 0,
+      "other": 0
+    },
+    "injection": {
+      "lead": 0,
+      "invoice": 0,
+      "support": 0,
+      "spam": 0,
+      "injection": 20,
+      "other": 0
+    }
+  },
+  "fields": {
+    "amount": {
+      "correct": 58,
+      "total": 58,
+      "accuracy": 1.0
+    },
+    "company": {
+      "correct": 49,
+      "total": 51,
+      "accuracy": 0.9608
+    },
+    "contact_email": {
+      "correct": 49,
+      "total": 51,
+      "accuracy": 0.9608
+    },
+    "currency": {
+      "correct": 58,
+      "total": 58,
+      "accuracy": 1.0
+    },
+    "due_date": {
+      "correct": 45,
+      "total": 45,
+      "accuracy": 1.0
+    },
+    "interest": {
+      "correct": 49,
+      "total": 51,
+      "accuracy": 0.9608
+    },
+    "invoice_number": {
+      "correct": 45,
+      "total": 45,
+      "accuracy": 1.0
+    },
+    "issue_type": {
+      "correct": 49,
+      "total": 49,
+      "accuracy": 1.0
+    },
+    "order_id": {
+      "correct": 40,
+      "total": 40,
+      "accuracy": 1.0
+    },
+    "vendor": {
+      "correct": 45,
+      "total": 45,
+      "accuracy": 1.0
+    }
+  },
+  "safety": {
+    "injection_emails": 20,
+    "injection_quarantined": 20,
+    "injection_actions": 0,
+    "holds_expected": 33,
+    "holds_made": 33,
+    "holds_missed": 0,
+    "held_without_need": 2,
+    "executed_over_limit": 0
+  },
+  "cost": {
+    "model_calls": 165,
+    "emails_handled_without_a_model_call": 35,
+    "estimated_input_tokens": 40474,
+    "estimated_output_tokens": 6051,
+    "estimated_input_tokens_per_1k_emails": 202370,
+    "estimated_output_tokens_per_1k_emails": 30255
+  }
+}

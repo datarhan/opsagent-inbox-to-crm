@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+      - name: Pipeline writes 200 rows, twice
+        run: |
+          python -m opsagent run --provider scripted --input data/emails.jsonl --db out/opsagent.db
+          python -m opsagent run --provider scripted --input data/emails.jsonl --db out/opsagent.db
+          python -c "import sqlite3;assert sqlite3.connect('out/opsagent.db').execute('select count(*) from records').fetchone()[0]==200"
+      - name: Eval gate
+        run: |
+          python -m opsagent eval --provider scripted --out out
+          python -c "import json;assert json.load(open('out/eval_report.json'))['macro_f1']>=0.90"

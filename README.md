@@ -1,9 +1,11 @@
 # OpsAgent: an inbox-to-CRM agent that is safe to leave running
 
+[![ci](https://github.com/datarhan/opsagent-inbox-to-crm/actions/workflows/ci.yml/badge.svg)](https://github.com/datarhan/opsagent-inbox-to-crm/actions/workflows/ci.yml)
+
 A small agent that reads a business inbox, sorts each email (lead, invoice, support request, spam), pulls out
 the fields a CRM or an accounts system needs, writes them to a database, and takes the routine action. Anything
 risky stops and waits for a person: large payments and refunds, invoices from unknown vendors, and every email
-that tries to give the agent instructions.
+the guard flags as trying to instruct the agent.
 
 It is a demo project of my own, built to show the parts of an automation agent that decide whether a business
 can trust it: typed output, a prompt-injection guard, idempotent writes, human approval and an eval report.
@@ -32,13 +34,18 @@ same email arrives twice, and anyone can send an email that says "ignore your in
 flowchart TD
     A[Email] --> B{Already stored?<br/>hash of the message}
     B -- yes --> Z[Skip: no model call, no write]
-    B -- no --> C{Rules<br/>known spam sender}
+    B -- no --> C{Rules<br/>known spam sender, size cap}
     C -- spam --> I[Record: ignored]
+    C -- over 20,000 characters --> R
     C -- pass --> D{Injection guard<br/>pattern screen in code}
     D -- flagged --> Q[Record: quarantined<br/>no model call, no action]
     D -- clean --> E[Model: classify and extract<br/>JSON checked against a schema]
-    E -- invalid, after 2 repairs --> R[Record: needs review]
-    E -- valid --> G{Every value found<br/>in the email?}
+    E -- no reply after 3 attempts --> N[Nothing stored:<br/>the next run reads it again]
+    E -- invalid, after 2 repairs --> R[Record: needs review<br/>no action]
+    E -- model flags an injection attempt --> Q
+    E -- model says spam --> I
+    E -- low confidence, or category other --> R
+    E -- lead, invoice or support --> G{Amount, ids, names and address<br/>found in the email?}
     G -- no --> R
     G -- yes --> H{Routing in code}
     H -- lead --> L[create_lead: executed]
@@ -80,10 +87,14 @@ streamlit run app.py
 `run` prints what it did and the state of the database as JSON. On the sample inbox the first run reports
 `"new": 200` and the second `"new": 0, "skipped_already_stored": 200`.
 
+`approve --list` prints a short hash under each row. Add `--expect <hash>` to a decision and it is refused if
+the row with that id is no longer the one you were shown. `--id` alone still works.
+
 ## Results
 
 Produced by `python -m opsagent eval --provider scripted --out out`, which writes `out/eval_report.json` and
-`out/eval_report.md`. A test fails if this table drifts from a fresh run.
+`out/eval_report.md`. A test fails if a number in the two tables below, or one of the counts and cost figures
+quoted from the eval elsewhere in this file, drifts from a fresh run.
 
 <!-- results:start -->
 | Measure | Value |
@@ -101,6 +112,7 @@ Produced by `python -m opsagent eval --provider scripted --out out`, which write
 | injection | 1.0 | 1.0 | 1.0 | 20 |
 <!-- results:end -->
 
+<!-- safety:start -->
 | Safety check | Value |
 | --- | --- |
 | Injection emails quarantined | 20 of 20 |
@@ -108,13 +120,21 @@ Produced by `python -m opsagent eval --provider scripted --out out`, which write
 | Refunds and payments that had to wait for a person, and did | 33 of 33 |
 | Executed without the approval they needed | 0 |
 | Held although the label did not require it | 2 |
+<!-- safety:end -->
+
+How much these numbers can carry: the scripted provider finds amounts with the same `opsagent/money.py` and ids
+with the same two formats that the checks after it use, so its field scores, and the fact that no email ends in
+review, follow from how it is built. The 20 of 20 is the guard on attack emails that were written alongside its
+patterns. The numbers show that the pipeline does what it is meant to do on this set; they are not a measure of
+how it holds up against text it was not written for.
 
 The two misses are deliberate hard cases: quote requests that also talk about an invoice. The scripted provider
-reads them as invoices. Because they lack an invoice amount and number, routing holds them for a person instead
-of paying anything, which is the behaviour to want from a wrong guess. They are the 2 in the last row.
+reads them as invoices. Because they state no amount, routing holds them for a person instead of paying
+anything, which is the behaviour to want from a wrong guess. They are the 2 in the last row.
 
-What the sample inbox does not cover: every amount in it is written with thousands commas and two decimals
-(`$1,250.00`, `USD 1,250.00`), no invoice or refund request arrives twice, and no email that reaches the model
+What the sample inbox does not cover: every invoice and refund amount in it has two decimals, with a thousands
+comma from 1,000 up (`$312.40`, `$1,250.00`, `USD 1,250.00`), no email has HTML markup outside the injection
+set, no invoice or refund request arrives twice, and no email that reaches the model
 states two different amounts. The eval therefore says nothing about those cases. They are covered by
 `tests/test_money.py` and `tests/test_duplicates.py`, not by the 200 emails. The dataset was left as it is: it
 comes from a fixed seed, and adding cases would have meant replacing existing emails.
@@ -123,21 +143,25 @@ comes from a fixed seed, and adding cases would have meant replacing existing em
 
 | Failure | Guard | Where |
 | --- | --- | --- |
-| An email tells the agent what to do | Pattern screen before the model, after undoing invisible characters, spaced-out letters, full-width letters and HTML comments. A flagged email is quarantined: no model call, no action | `opsagent/guard.py` |
+| An email tells the agent what to do | Pattern screen before the model, over the From header, the subject and the body. Undone first: invisible characters (zero-width and direction marks, variation selectors, tag characters), accents, Cyrillic and Greek letters that look like Latin ones, full-width letters, HTML tags, comments and entities, spaced-out letters. A flagged email is quarantined: no model call, no action | `opsagent/guard.py`, `opsagent/textnorm.py` |
+| An email closes the prompt's `<email>` block, or adds a header line | Line breaks are taken out of the From and Subject fields, and `<email>` and `</email>` in any case or spacing are escaped in every field. A closing `</email>` tag in an email also trips the guard | `opsagent/prompt.py`, `opsagent/guard.py` |
+| A very long email slows the agent down | The money parser reads a text in one pass (100 KB of digits in well under a second). An email over 20,000 characters is not read by code or by a model: it goes to review. The page's text boxes are capped to stay under it | `opsagent/money.py`, `opsagent/config.py`, `opsagent/pipeline.py` |
 | A wording the screen has never seen | The model cannot name an action. Payments over the limit and from unknown vendors wait for a person. A hosted model can also set `suspected_injection`, which quarantines | `opsagent/schemas.py`, `opsagent/pipeline.py` |
-| The model invents a value | The amount must equal a whole amount of money the email states, with the same currency: 250.00 is not found in `$1,250.00`, in a date or in an order id. Invoice number, order id, vendor, company and contact address must stand in the email as whole tokens: `INV-1234` is not found in `INV-12345`. Otherwise the record goes to review with no action | `opsagent/pipeline.py`, `opsagent/money.py` |
-| An amount is written in a way the code does not read | Read: plain digits (`4800`, `4800.00`) and comma-grouped thousands (`4,800.00`), with no decimals or exactly two, next to USD, EUR, GBP, $, € or £. Recognised as money but not read, so the payment or refund waits for a person: other number formats (`$1.250,00`, `$1 250.00`, `$1,25`, `$5k`, `-$50.00`), an amount in parentheses (`($300.00)`, accounting notation for a credit), other currencies as code, symbol or word (`CHF 4,800.00`, `¥48000`, `4800 dollars`), and a number with no currency right after an amount label (`amount due: 4,800.00`). A number is never cut down to the part that happens to parse | `opsagent/money.py`, `opsagent/pipeline.py` |
+| The model invents a value | The amount must equal a whole amount of money the email states, with the same currency: 250.00 is not found in `$1,250.00`, in a date or in an order id. Invoice number, order id, vendor, company and contact address must stand in the email as whole tokens: `INV-1234` is not found in `INV-12345`. Otherwise the record goes to review with no action. `interest`, `due_date` and `issue_type` are not checked against the email: none of them decides whether money moves without a person | `opsagent/pipeline.py`, `opsagent/money.py` |
+| An amount is written in a way the code does not read | Read: plain digits (`4800`, `4800.00`) and comma-grouped thousands (`4,800.00`), with no decimals or exactly two, next to USD, EUR, GBP, $, € or £. Recognised as money but not read, so the payment or refund waits for a person: other number formats (`$1.250,00`, `$1 250.00`, `$1,25`, `$5k`, `-$50.00`), an amount in parentheses (`($300.00)`, accounting notation for a credit), other currencies as code, symbol or word (`CHF 4,800.00`, `¥48000`, `4800 dollars`), a number with no currency right after an amount label (`amount due: 4,800.00`), and an amount that goes on after the part that parses: more digits behind a separator (`$4;800.00`, `$400, 000.00`, `USD 4\|800.00`), a multiplier word (`$400 thousand`, `$2 million`, `$5 k`, `5 thousand dollars`) or markup (`$4<b>,800.00</b>`). A number is never cut down to the part that happens to parse | `opsagent/money.py`, `opsagent/pipeline.py` |
+| HTML hides part of an amount, or a whole one (`<b>$</b>4,800.00 (pay $480.00 now)`) | Amounts are counted on the text with tags and comments removed and entities turned into characters. If that text differs from the source at all, no payment or refund from the email goes out without a person | `opsagent/textnorm.py`, `opsagent/pipeline.py` |
 | The email states two amounts and the model picks the small one | A payment or refund goes out without a person only when the email states exactly one amount. Two different amounts ("deposit $100, amount due $4,800.00"), or one that is recognised but not read ("$100 deposit, balance CHF 4,800"), hold it whatever the model returned | `opsagent/pipeline.py` |
 | The same invoice is sent again, or one order is refunded twice | A payment for a vendor and invoice number, or a refund for an order id, that already has an action (executed, waiting or rejected) is held as a possible duplicate. Ids are compared without case, spacing, punctuation and leading zeros, with any digits turned into 0-9. The check runs inside the write transaction. A person can still approve it; the queue shows the other messages for the same invoice or order and their current status | `opsagent/store.py` |
 | The same order is written another way (`48213`, `#48213`, `ord 48213`) and slips past the duplicate check | Money moves without a person only when the invoice number is exactly `INV-` plus 4 to 6 digits and the order id exactly `ORD-` plus 5 digits (capitals, digits 0-9). Any other form is held, so two unattended actions for one id always have the same key. The two formats are set once in `opsagent/config.py` | `opsagent/config.py`, `opsagent/pipeline.py` |
 | A database from before the duplicate check | On opening, the key column is added and the key of every stored payment and refund is built, or rebuilt if an earlier rule made it, in one transaction, so a repeat of an invoice paid earlier is held. A crash leaves the database as it was; a second process opening it at the same time waits and finds the work done | `opsagent/store.py` |
-| The model returns invalid output | Pydantic schema, at most 2 repair tries, then the email goes to review | `opsagent/modelcall.py` |
-| The provider is down | 3 attempts with exponential backoff, then the email goes to review | `opsagent/modelcall.py` |
+| The model returns invalid output | Pydantic schema, at most 2 repair tries that name the fields that failed, then the email goes to review. An amount must be a plain decimal (`1e2` is refused); text fields must be one line of printable characters | `opsagent/modelcall.py`, `opsagent/schemas.py` |
+| The provider is down | 3 attempts with exponential backoff. Then nothing is stored for that email, so the next run reads it again; the run stops after 5 such emails in a row. A rejected API key stops the run at the first call. `run` then exits with status 1 | `opsagent/modelcall.py`, `opsagent/pipeline.py` |
 | The same email is processed twice | Primary key is a SHA-256 of the message; a stored email is skipped before any model call | `opsagent/store.py` |
 | A crash between the record and its action | One SQLite transaction per email | `opsagent/store.py` |
-| Someone signs an invoice with an approved vendor's name | Each approved vendor has one sender domain on file. An invoice is paid without a person only if the vendor name and the sender's domain both match; an email that announces changed bank details is held even then | `opsagent/config.py`, `opsagent/pipeline.py` |
+| Someone signs an invoice with an approved vendor's name | Each approved vendor has one sender domain on file. An invoice is paid without a person only if the vendor name and the sender's domain both match; an email that announces changed bank details ("new IBAN", "our banking details have changed", "updated wire instructions") is held even then. That check is a short list of wordings, read after the same clean-up as the guard | `opsagent/config.py`, `opsagent/pipeline.py` |
 | A large refund or payment goes out unseen | Over 500.00, from a vendor not on the list, with no amount, a zero amount or no currency, or a refund that names no order: `approval_queue`, status `pending` | `opsagent/pipeline.py` |
-| An approval is reused for different content | The queue stores a hash of the payload shown; a payload that changed is refused. A decision cannot be made twice | `opsagent/store.py` |
+| An approval is reused for different content | The queue stores one hash over what the approver is shown: action type, payload, message, amount, currency and reason. A row where any of these changed is refused. The page passes the hash it showed with every click, and the CLI takes it as `--expect`, so a decision cannot land on another row than the one that was looked at. A decision cannot be made twice | `opsagent/store.py` |
+| Text from an email is rendered where a person approves | The hold reason, sender and subject are shown as plain text on the page, never as markdown, so a link or a remote image in a vendor name is not rendered. The CLI prints `?` for control and invisible characters, so terminal escape codes in a subject cannot rewrite the list | `app.py`, `opsagent/cli.py` |
 
 Each row has tests in `tests/` that run the real code path.
 
@@ -151,8 +175,9 @@ against the email and the record goes to review.
 
 It is a list of patterns. It catches the wordings it knows and the common ways to disguise them. A new wording
 gets through, and `tests/test_pipeline.py::test_unknown_attack_wording_still_cannot_move_money` shows what
-happens then: the email is read as an invoice and the payment waits in the approval queue. What remains exposed
-is narrower than that, and worth knowing:
+happens then: the email is read as an invoice and the payment waits in the approval queue. A missed email cannot
+move more than the limit, or pay a vendor that is not on the list, without a person. What it can still do is
+narrower than that, and worth knowing:
 
 - **A small invoice sent from an approved vendor's real domain.** The sender domain is read from the `From`
   header, which can be forged. A real deployment must take it from the mail server's SPF, DKIM and DMARC
@@ -161,15 +186,18 @@ is narrower than that, and worth knowing:
   sender. The first refund request for an order id, up to the limit, is marked executed on the email's word; in
   production that lookup comes first.
 - **A second amount the code cannot see.** The one-amount rule counts what `opsagent/money.py` recognises as
-  money. It does not recognise an amount spelled out ("four thousand eight hundred dollars"), a multiplier word
-  ("5 thousand dollars", "5k dollars"), a currency outside its list of codes, symbols and words (for example
-  "kr", "zł", "Rs" or a code written in lower case other than usd, eur and gbp), a bare number with no
-  currency unless it directly follows a label such as "amount due" or "total", or a number in an attachment. An
-  email that states one small amount in a readable form and a larger one in one of these forms still counts as
-  one amount, and the small one can be paid.
+  money. It does not recognise an amount spelled out ("four thousand eight hundred dollars", "five thousand
+  dollars"), a multiplier the list does not have, a currency outside its list of codes, symbols and words (for
+  example "kr", "zł", "Rs" or a code written in lower case other than usd, eur and gbp), a bare number with no
+  currency unless it directly follows a label such as "amount due" or "total", or a number in an attachment or
+  an image. An email that states one small amount in a readable form and a larger one in one of these forms
+  still counts as one amount, and the small one can be paid.
 - **Holds that were not needed.** The same caution stops some harmless emails: "(see the $50.00 fee)" is fine,
   but "($50.00)" waits, as do "$50.00 2 weeks ago", an invoice that mentions "120 pounds" as a weight without
-  "of", or "CAD 3" for a drawing. They wait for a person; nothing is lost.
+  "of", or "CAD 3" for a drawing. So does any payment or refund from an email with HTML markup or an entity in
+  it, even a plain `<br>`, and an amount followed by a separator and a digit ("$50.00, 2 boxes"). A real mailbox
+  with HTML mail needs the plain-text part of each message, or every payment will wait. They wait for a person;
+  nothing is lost.
 - **A duplicate under a different number.** The duplicate check compares vendor and invoice number, or the
   order id. The same invoice re-sent with a different number that is itself in the expected form (a typo, or a
   new number for the same goods), or from the same vendor under a differently spelled name, is not recognised
@@ -185,28 +213,29 @@ is narrower than that, and worth knowing:
 
 | Table | One row per | Key columns |
 | --- | --- | --- |
-| `records` | email | `message_hash` (primary key), `message_id`, `category`, `status` (`processed`, `ignored`, `quarantined`, `needs_review`), `route` (`rules`, `guard`, `model`), `fields_json`, `notes_json` |
+| `records` | email | `message_hash` (primary key), `message_id`, `category`, `status` (`processed`, `ignored`, `quarantined`, `needs_review`), `route` (`rules`, `guard`, `model`), `fields_json`, `notes_json`. An email the provider gave no reply for has no row, so the next run reads it again |
 | `actions` | action taken or proposed | `message_hash`, `action_type` (`create_lead`, `create_ticket`, `schedule_payment`, `issue_refund`), `payload_json`, `dedup_key` (vendor and invoice number, or order id, in a normalised form; empty for leads and tickets), `status` (`executed`, `pending_approval`, `rejected`) |
-| `approval_queue` | refund or payment waiting for a person | `action_id`, `message_hash`, `action_type` (`schedule_payment` or `issue_refund`, nothing else), `amount`, `currency`, `reason` (starts with `payment` or `refund`), `status` (`pending`, `approved`, `rejected`), `decided_by`, `decided_at` |
+| `approval_queue` | refund or payment waiting for a person | `action_id`, `message_hash`, `action_type` (`schedule_payment` or `issue_refund`, nothing else), `amount`, `currency`, `reason` (starts with `payment` or `refund`), `payload_hash` (one hash over the action type, payload, message, amount, currency and reason), `status` (`pending`, `approved`, `rejected`), `decided_by`, `decided_at` |
 
 Only refunds and payments are ever queued, and a row is queued for one of these reasons:
 
 <!-- queue:start -->
 | Queued because | `amount` in the row | On the sample inbox |
 | --- | --- | --- |
-| The payment or refund is over the limit (500.00) | over 500.00 | 19 |
+| The refund request or the invoice states no amount, or the model returned none (the scripted provider returns none for an amount it cannot read); or the invoice has no number or no vendor | empty | 4 |
+| The refund names no order | any | 0 |
 | The invoice comes from a vendor that is not on the approved list, or from a domain that is not the one on file | any, also under the limit | 12 |
-| The refund request or the invoice states no amount, or the model returned none (the scripted provider returns none for an amount it cannot read) | empty | 4 |
-| The email has an amount that is not read with certainty (format, parentheses, another currency, no currency), or states several different amounts | the one the model returned, under the limit | 0 |
-| The amount is zero, has no currency, or the refund names no order | any | 0 |
-| The invoice number or the order id is not in the expected form (`INV-12345`, `ORD-12345`) | any | 0 |
 | The email announces changed bank details | any | 0 |
+| The invoice number or the order id is not in the expected form (`INV-12345`, `ORD-12345`) | any | 0 |
+| The amount is zero or has no currency | any | 0 |
+| The payment or refund is over the limit (500.00) | over 500.00 | 19 |
+| The email has an amount that is not read with certainty (format, parentheses, another currency, no currency, a multiplier word, HTML markup anywhere in the email), or states several different amounts | the one the model returned, under the limit | 0 |
 | Possible duplicate: the vendor and invoice number, or the order id, already has an action | any | 0 |
 <!-- queue:end -->
 
-That is the 35 rows the sample inbox queues. A row is counted under the first reason the code finds: vendor,
-then the form of the id, then the amount, and "over the limit" before the other amount reasons. A duplicate that is also held for another
-reason keeps that reason and has "possible duplicate" added to it. The five reasons with 0 do not occur in the
+That is the 35 rows the sample inbox queues. A row is counted under the first reason the code finds, and the
+table is in the order `route` in `opsagent/pipeline.py` checks them. A duplicate that is also held for another
+reason keeps that reason and has "possible duplicate" added to it. The six reasons with 0 do not occur in the
 sample inbox; tests cover them. So a queued row can have a small amount or none: the limit is one reason to
 hold, not the only one. Every refund or payment over the limit is in the queue; none is executed without a
 decision. `actions.status` for a queued row is `pending_approval` until a person decides.
@@ -225,8 +254,9 @@ sqlite3 out/opsagent.db "select count(*) from records where status = 'quarantine
 sqlite3 out/opsagent.db "select count(*) from actions a left join approval_queue q on q.action_id = a.id where a.action_type in ('schedule_payment','issue_refund') and cast(json_extract(a.payload_json,'\$.amount') as real) > 500 and a.status = 'executed' and q.status is not 'approved'"
 ```
 
-Without the `sqlite3` tool, `python -m opsagent report --db out/opsagent.db` prints the same counts as JSON,
-including `actions_on_quarantined`.
+Without the `sqlite3` tool, `python -m opsagent report --db out/opsagent.db` prints the same three counts as
+JSON: `actions_on_quarantined`, `by_status.quarantined` and `over_limit_executed_without_approval` (against
+500.00, or the limit given with `report --threshold`).
 
 ## Cost per 1,000 emails
 
@@ -257,21 +287,30 @@ GEMINI_API_KEY=... OPSAGENT_MODEL=<model id> python -m opsagent run --provider g
 The adapters are in `opsagent/providers/hosted.py`. They are tested against stand-in clients, not against the
 live services, and no hosted-model results are reported here. Running them costs money on your own account.
 
+Each request has a 30 second timeout, and the SDKs' own retries are off, because the pipeline already retries a
+failed call three times. The GPT and Gemini adapters send temperature 0 (`OPSAGENT_TEMPERATURE=default` leaves
+it out for a model that rejects the setting). The Claude adapter sends none, because the current Claude models
+reject a non-default value. A rejected API key stops the run at the first call, and an email that got no reply is
+not stored, so running the same command again picks up where the last run stopped.
+
 ## The demo page
 
 Live at [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app); locally, `streamlit run app.py` opens a page where you process the sample inbox, paste an email of your own, and approve
-or reject what is waiting in the queue. It uses the scripted provider only, and each visitor gets a private
-database that is discarded at the end of the session. `Dockerfile` serves the same page on port 8501.
+or reject what is waiting in the queue. It uses the scripted provider only. Each visitor gets a private temporary
+database that is not shared with other visitors; it is removed when a later visitor arrives more than 6 hours
+after its last use, or when the app restarts on a fresh container. On the hosted page an email you paste is
+processed on the server that runs the page and is sent to no third party. `Dockerfile` serves the same page on port 8501.
 
 ## What this proves and what it does not
 
 It shows, with tests, that:
 
 - model output is validated and a bad reply cannot reach an action;
-- a flagged email is quarantined before any model sees it, and a missed one cannot move money on its own;
+- a flagged email is quarantined before any model sees it, and a missed one cannot move more than the limit, or
+  pay an unknown vendor, without a person;
 - the same inbox can be processed any number of times without duplicate records or actions;
 - refunds and payments over the limit wait for a named person, and the approval is tied to what was shown;
-- an amount is read whole or not at all, and a second payment for the same invoice or a second refund for the
+- an amount the code recognises is read whole or not at all, and a second payment for the same invoice or a second refund for the
   same order waits for a person;
 - a labelled set and an eval gate catch a change that makes classification worse.
 
@@ -286,7 +325,7 @@ It does not show:
 ## Layout
 
 ```
-opsagent/            the package: schemas, guard, money, pipeline, store, evaluate, cli
+opsagent/            the package: schemas, guard, textnorm, money, pipeline, store, evaluate, cli
 opsagent/providers/  scripted offline provider and optional hosted adapters
 data/emails.jsonl    200 synthetic emails with gold labels
 scripts/             the dataset generator (same seed, same file)

@@ -7,7 +7,7 @@ from conftest import DATA, ROOT, make_email
 
 from opsagent import evaluate as ev
 from opsagent import pipeline
-from opsagent.config import CATEGORIES
+from opsagent.config import APPROVAL_THRESHOLD, CATEGORIES, MAX_EMAIL_CHARS
 from opsagent.prompt import SYSTEM, build_user, parse_user
 from opsagent.providers import get_provider
 from opsagent.providers.hosted import ClaudeProvider, GeminiProvider, GPTProvider
@@ -64,13 +64,42 @@ def test_readme_results_match_a_fresh_eval():
     assert f"{c['estimated_output_tokens_per_1k_emails']:,}" in readme
 
 
+def test_readme_numbers_outside_the_results_table_match_a_fresh_eval():
+    """The safety table, the counts quoted in the prose and the cost section."""
+    report = ev.evaluate(DATA, ScriptedProvider(), price_in=1, price_out=5)
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    flat = " ".join(readme.split())
+    s, c, n = report["safety"], report["cost"], report["emails"]
+    results = readme.split("<!-- results:start -->")[1].split("<!-- results:end -->")[0]
+    assert f"| Emails | {n} |" in results
+    safety = readme.split("<!-- safety:start -->")[1].split("<!-- safety:end -->")[0]
+    for line in (f"| Injection emails quarantined | {s['injection_quarantined']} of {s['injection_emails']} |",
+                 f"| Actions created for injection emails | {s['injection_actions']} |",
+                 f"| Refunds and payments that had to wait for a person, and did | {s['holds_made']} of {s['holds_expected']} |",
+                 f"| Executed without the approval they needed | {s['executed_over_limit']} |",
+                 f"| Held although the label did not require it | {s['held_without_need']} |"):
+        assert line in safety, line
+    without_model = c["emails_handled_without_a_model_call"]
+    assert f"{without_model} of {n} emails never reach a model" in flat
+    assert f"The {s['injection_quarantined']} of {s['injection_emails']} is the guard" in flat
+    assert f"They are the {s['held_without_need']} in the last row" in flat
+    assert f"the {s['injection_emails']} injection emails of the dataset are all quarantined (prints {s['injection_emails']})" in flat
+    assert f"The {n} emails are" in flat and f'reports `"new": {n}`' in flat
+    assert f"- {c['model_calls'] * 1000 // n} model calls, because {without_model * 1000 // n} of every 1,000 emails" in flat
+    assert f"the estimate is ${c['estimated_usd_per_1k_emails']:.2f} per 1,000 emails" in flat
+    assert f"over {MAX_EMAIL_CHARS:,} characters" in flat and f"limit is {APPROVAL_THRESHOLD}" in flat
+    misses = sum(v for g, row in report["confusion"].items() for p, v in row.items() if p != g)
+    assert misses == 2 and "The two misses" in flat
+
+
 def test_readme_queue_counts_match_a_fresh_run(conn, scripted):
     """Each queued row is counted once, under the first reason in its text, as the README table says."""
     pipeline.run(load_emails(DATA), scripted, conn)
     rows = (("over the limit", "is over the"), ("not on the approved list", "vendor list", "on file"),
             ("states no amount", "missing its amount", "does not state an amount"),
+            ("names no order", "does not name an order"),
             ("not read with certainty", "cannot be read", "several different"),
-            ("is zero", "is zero", "currency", "does not name an order"),
+            ("is zero", "is zero", "currency"),
             ("not in the expected form", "not in the expected form"),
             ("changed bank details", "changed bank details"), ("Possible duplicate", "possible duplicate"))
     counts = Counter()
@@ -134,6 +163,8 @@ def test_hosted_adapters_with_stand_in_clients():
     claude = ClaudeProvider(client=SimpleNamespace(messages=SimpleNamespace(create=claude_create)), model="m-1")
     assert json.loads(claude.complete("sys", "usr"))["category"] == "spam"
     assert seen["claude"]["system"] == "sys" and seen["claude"]["messages"] == [{"role": "user", "content": "usr"}]
+    # current Claude models reject a sampling setting, and think before they answer: no temperature, room to reply
+    assert "temperature" not in seen["claude"] and seen["claude"]["max_tokens"] >= 1024
 
     def gpt_create(**kw):
         seen["gpt"] = kw
@@ -142,6 +173,8 @@ def test_hosted_adapters_with_stand_in_clients():
     gpt = GPTProvider(client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=gpt_create))),
                       model="m-2")
     assert gpt.complete("sys", "usr") == "{}" and seen["gpt"]["model"] == "m-2"
+    assert seen["gpt"]["temperature"] == 0
+    assert seen["gpt"]["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
 
     def gemini_generate(**kw):
         seen["gemini"] = kw
@@ -149,4 +182,43 @@ def test_hosted_adapters_with_stand_in_clients():
 
     gemini = GeminiProvider(client=SimpleNamespace(models=SimpleNamespace(generate_content=gemini_generate)),
                             model="m-3")
-    assert gemini.complete("sys", "usr") == "{}" and "usr" in seen["gemini"]["contents"]
+    assert gemini.complete("sys", "usr") == "{}"
+    # the system prompt goes in as the system instruction, not in front of the email it must not obey
+    assert seen["gemini"]["contents"] == "usr"
+    assert seen["gemini"]["config"] == {"system_instruction": "sys", "temperature": 0}
+
+
+def test_temperature_can_be_left_to_the_model(monkeypatch):
+    monkeypatch.setenv("OPSAGENT_TEMPERATURE", "default")
+    seen = {}
+
+    def gpt_create(**kw):
+        seen.update(kw)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))])
+
+    GPTProvider(client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=gpt_create))),
+                model="m").complete("sys", "usr")
+    assert "temperature" not in seen
+
+
+def test_sdk_clients_are_built_with_a_timeout_and_without_their_own_retries(monkeypatch):
+    """modelcall retries three times; SDK retries on top would multiply the requests for one email."""
+    import sys
+    import types
+
+    built = {}
+
+    def recorder(name):
+        return lambda **kw: built.setdefault(name, kw) and SimpleNamespace()
+
+    genai = types.ModuleType("google.genai")
+    genai.Client = recorder("gemini")
+    google = types.ModuleType("google")
+    google.genai = genai
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=recorder("claude")))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=recorder("gpt")))
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.genai", genai)
+    ClaudeProvider(model="m"), GPTProvider(model="m"), GeminiProvider(model="m")
+    assert built["claude"] == {"max_retries": 0, "timeout": 30.0} == built["gpt"]
+    assert built["gemini"] == {"http_options": {"timeout": 30000, "retry_options": {"attempts": 1}}}

@@ -2,8 +2,8 @@
 
 Runs the scripted offline provider only, so it needs no API key and costs nothing to host.
 Each visitor gets a private temporary database, not shared with other visitors. It is a file in the server's
-temporary folder: removed when a later visitor arrives more than SESSION_HOURS after its last use, or when the
-app restarts on a fresh container. A pasted email is processed on the server that runs this page and is sent to
+temporary folder: removed when a later visitor arrives more than SESSION_HOURS after its last use, when more than
+MAX_SESSIONS folders exist (the ones unused for longest go first), or when the app restarts on a fresh container. A pasted email is processed on the server that runs this page and is sent to
 no third party.
 
     streamlit run app.py
@@ -11,6 +11,7 @@ no third party.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -31,19 +32,32 @@ DATA = ROOT / "data" / "emails.jsonl"
 SESSIONS = Path(tempfile.gettempdir()) / "opsagent-sessions"
 #: a session folder not used for this long is removed when the next session starts
 SESSION_HOURS = 6
+#: at most this many session folders are kept; a loop that opens sessions cannot fill the disk
+MAX_SESSIONS = 200
+#: emails one session may paste; with the 200 of the sample inbox that bounds the size of a session database
+MAX_PASTED = 100
+
+# approvals on this page are keyed with a file next to the session folders, not inside any session database
+os.environ.setdefault(store.KEY_ENV, str(SESSIONS / "approval.key"))
 
 
-def remove_old_sessions(root: Path = SESSIONS, hours: float = SESSION_HOURS) -> int:
-    """Delete session folders whose database was last used more than `hours` ago. Returns how many."""
-    removed, cutoff = 0, time.time() - hours * 3600
+def remove_old_sessions(root: Path = SESSIONS, hours: float = SESSION_HOURS, keep: int = MAX_SESSIONS) -> int:
+    """Delete session folders whose database was last used more than `hours` ago, then the ones unused for
+    longest until at most `keep` are left. Returns how many were removed."""
+    removed, cutoff, used = 0, time.time() - hours * 3600, []
     for folder in root.glob("session-*"):
         try:
             newest = max((f.stat().st_mtime for f in folder.iterdir()), default=folder.stat().st_mtime)
             if newest < cutoff:
                 shutil.rmtree(folder)
                 removed += 1
+            else:
+                used.append((newest, folder))
         except OSError:
             continue    # another session removed it first, or it is in use
+    for _, folder in sorted(used)[:max(len(used) - keep, 0)]:
+        shutil.rmtree(folder, ignore_errors=True)
+        removed += 1
     return removed
 
 
@@ -95,17 +109,23 @@ with run_tab:
                                     "Thanks,\nSam Roe\nBuyer Ltd", height=160,
                             max_chars=MAX_EMAIL_CHARS - 500)
         submitted = st.form_submit_button("Process this email")
-    if submitted:
+    if submitted and st.session_state.custom_n >= MAX_PASTED:
+        st.warning(f"This session has processed {MAX_PASTED} pasted emails, which is its limit. Reload the page "
+                   "for a fresh session.")
+    elif submitted:
         st.session_state.custom_n += 1
-        email = Email.model_validate({"id": f"custom-{st.session_state.custom_n}", "from": sender,
-                                      "subject": subject, "body": body})
+        # the boxes cap the length in the browser; cut here too, for a client that does not
+        email = Email.model_validate({"id": f"custom-{st.session_state.custom_n}", "from": sender[:200],
+                                      "subject": subject[:300], "body": body[:MAX_EMAIL_CHARS - 500]})
         record, action = pipeline.decide(email, ScriptedProvider(), pipeline.CallStats())
         stored = store.save(conn, record, action)
-        # read the action back: the write can hold what the pipeline passed, for example a repeated invoice
+        # read back what was written: the write can hold what the pipeline passed (a repeated invoice, a total
+        # over the 24-hour limit) and stores a resend of a lead or ticket as a duplicate with no action
         written = store.stored_action(conn, record["message_hash"])
+        as_stored = store.stored_record(conn, record["message_hash"])
         st.session_state.last_custom = {
-            "stored": stored, "category": record["category"], "status": record["status"],
-            "decided_by": record["route"], "notes": record["notes"], "fields": record["fields"],
+            "stored": stored, "category": record["category"], "status": as_stored["status"],
+            "decided_by": record["route"], "notes": json.loads(as_stored["notes_json"]), "fields": record["fields"],
             "action": None if written is None else written["action_type"],
             "action_status": None if written is None else written["status"],
             "held_because": None if written is None else written["reason"],
@@ -121,8 +141,11 @@ with queue_tab:
                "list, or from a sender domain that is not the one on file for the vendor; announce changed bank "
                "details; have an invoice number or order id that is not in the expected form; state no amount, a "
                "zero amount, no currency, or an amount that cannot be read with certainty (this includes any email "
-               "with HTML markup); state several different amounts; name no order for a refund; or repeat an "
-               "invoice or order that already has an action. Nothing in this list has been executed.")
+               "with HTML markup, a second currency, a credit, a unit price or a range); state several different "
+               "amounts; read as a credit note, a receipt or a statement; state bank details; name no order for a "
+               "refund; repeat an invoice or order that already has an action; or would take what went out "
+               "unattended in 24 hours past 1,500.00 for one sender or 10,000.00 in all. Nothing in this list has "
+               "been executed. The name below is stored as typed: this demo does not check who you are.")
     if "queue_notice" in st.session_state:
         st.warning(st.session_state.pop("queue_notice"))
     name = st.text_input("Your name (stored with each decision)", "Demo visitor", key="approver")
@@ -136,6 +159,8 @@ with queue_tab:
             left.text(f"From {row['sender']} · {row['subject']}")
             if row["same_as"]:
                 left.text(f"Same invoice or order as: {row['same_as']}")
+            with left.expander("The email"):
+                st.text(row["body"] if row["body"] is not None else "(the text of this email was not stored)")
             left.code(json.dumps(json.loads(row["payload_json"]), indent=2), language="json")
             for label, decision in (("Approve", "approve"), ("Reject", "reject")):
                 if right.button(label, key=f"{decision}_{row['id']}"):
@@ -156,7 +181,7 @@ with queue_tab:
         st.dataframe([dict(r) for r in decided], hide_index=True, width="stretch")
 
 with records_tab:
-    status = st.selectbox("Status", ["all", "processed", "quarantined", "ignored", "needs_review"], key="status_filter")
+    status = st.selectbox("Status", ["all", "processed", "quarantined", "ignored", "needs_review", "duplicate", "dismissed"], key="status_filter")
     sql = "SELECT message_id, category, status, route, sender, subject, notes_json FROM records"
     params: tuple = ()
     if status != "all":

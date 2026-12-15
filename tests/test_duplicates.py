@@ -78,7 +78,7 @@ def test_a_duplicate_of_a_decided_action_is_still_held(conn, scripted, first_dec
 
 def test_invoice_numbers_and_order_ids_are_compared_without_case_and_spacing(conn):
     def save(id, type, **payload):
-        record = pipeline._record(make_email("x", id=id), "t", category="invoice", status="processed", route="model")
+        record = pipeline._record(make_email(f"x {id}", id=id), "t", category="invoice", status="processed", route="model")
         return store.save(conn, record, {"type": type, "payload": payload, "hold_reason": None})
 
     save("a", "schedule_payment", vendor="Aldergate Steel", invoice_number="INV-48213", amount="10.00")
@@ -119,7 +119,7 @@ def test_approving_a_held_duplicate_is_a_persons_decision(conn, scripted, tmp_pa
 def test_a_database_from_before_the_duplicate_check_still_opens(tmp_path, scripted):
     db = tmp_path / "old.db"
     old = sqlite3.connect(db)
-    old.executescript(store.SCHEMA.replace("    dedup_key    TEXT,                   -- same invoice or same order, in a normalised form\n", ""))
+    old.executescript(OLD_SCHEMA)
     assert "dedup_key" not in [r[1] for r in old.execute("PRAGMA table_info(actions)")]
     old.close()
     conn = store.connect(db)
@@ -127,14 +127,21 @@ def test_a_database_from_before_the_duplicate_check_still_opens(tmp_path, script
     assert statuses(conn) == {"first": "executed", "again": "pending_approval"}
 
 
-OLD_SCHEMA = store.SCHEMA.replace(
-    "    dedup_key    TEXT,                   -- same invoice or same order, in a normalised form\n", "")
+def _without(schema: str, *columns: str) -> str:
+    kept = [line for line in schema.splitlines() if line.split()[:1] not in [[c] for c in columns]]
+    return "\n".join(kept).replace("processed_at TEXT NOT NULL,\n);", "processed_at TEXT NOT NULL\n);")
+
+
+#: the tables as they were before the email text and the sender address were stored with a record
+WITH_KEY_COLUMN = _without(store.SCHEMA, "body", "sender_address", "content_key", "reviewed_by", "reviewed_at")
+OLD_SCHEMA = _without(WITH_KEY_COLUMN, "dedup_key")
 
 
 def old_database(path, with_column: bool = False):
     """A database as an earlier version left it: one paid invoice and one refund, no keys."""
     old = sqlite3.connect(path)
-    old.executescript(store.SCHEMA if with_column else OLD_SCHEMA)
+    old.executescript(WITH_KEY_COLUMN if with_column else OLD_SCHEMA)
+    assert len(old.execute("PRAGMA table_info(records)").fetchall()) == 13
     assert ("dedup_key" in [r[1] for r in old.execute("PRAGMA table_info(actions)")]) is with_column
     rows = (("h1", "old-invoice", "schedule_payment", '{"amount": "180.00", "currency": "USD", "invoice_number": '
              '"INV-48213", "vendor": "Aldergate Steel"}'),

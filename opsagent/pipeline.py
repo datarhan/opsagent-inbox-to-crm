@@ -1,6 +1,7 @@
 """The pipeline: rules, injection guard, model, grounding check, routing. Only this module decides actions."""
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -8,9 +9,9 @@ from decimal import Decimal
 
 from opsagent import guard, money, store, textnorm
 from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MAX_EMAIL_CHARS, MIN_CONFIDENCE,
-                             ORDER_ID_FORMAT, SPAM_SENDER_DOMAINS)
+                             ORDER_ID_FORMAT, SENDER_LIMIT_24H, SPAM_SENDER_DOMAINS, TOTAL_LIMIT_24H)
 from opsagent.modelcall import CallStats, ProviderAuthError, ProviderRejected, ProviderUnavailable, extract
-from opsagent.schemas import Email, Extraction
+from opsagent.schemas import Email, Extraction, sender_key
 
 #: a run stops when this many emails in a row get no reply from the provider: it is down, not the emails
 MAX_EMAILS_WITHOUT_REPLY = 5
@@ -29,11 +30,13 @@ class RunStats:
     skipped: int = 0
     left_for_next_run: int = 0      # the provider gave no reply; nothing was stored for these
     stopped: str | None = None      # why the run ended before the last email, if it did
+    unreadable_lines: int = 0       # lines of the input file that were not an email (set by the caller)
     model: CallStats = field(default_factory=CallStats)
 
     def as_dict(self) -> dict:
         return {"seen": self.seen, "new": self.new, "skipped_already_stored": self.skipped,
                 "left_for_next_run": self.left_for_next_run, "stopped": self.stopped,
+                "unreadable_lines": self.unreadable_lines,
                 "model_calls": self.model.calls, "repairs": self.model.repairs,
                 "provider_errors": self.model.provider_errors, "fallbacks": self.model.fallbacks}
 
@@ -41,8 +44,11 @@ class RunStats:
 def _record(email: Email, provider_name: str, **kw) -> dict:
     base = {"message_hash": email.message_hash, "message_id": email.id, "received_at": email.received_at,
             "sender": email.sender, "subject": email.subject, "confidence": None, "fields": {}, "notes": [],
-            "provider": provider_name}
+            "provider": provider_name, "body": email.body[:MAX_EMAIL_CHARS], "sender_address": sender_key(email.sender),
+            "content_key": email.content_key}
     base.update(kw)
+    if len(email.body) > MAX_EMAIL_CHARS:
+        base["notes"] = [*base["notes"], f"only the first {MAX_EMAIL_CHARS} characters of the text are stored"]
     return base
 
 
@@ -201,8 +207,12 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
 
 
 def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROVAL_THRESHOLD,
-           sleep=None) -> tuple[dict, dict | None]:
-    """Classify one email and choose its action, without touching the database."""
+           sleep=None, skip_guard: bool = False) -> tuple[dict, dict | None]:
+    """Classify one email and choose its action, without touching the database.
+
+    skip_guard is for an email a person released from quarantine (see release): the pattern screen is not run
+    again, everything after it is.
+    """
     name = provider.name
     # 1. deterministic rules: no model call for mail from known spam senders
     if email.sender_domain in SPAM_SENDER_DOMAINS:
@@ -213,7 +223,7 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
         return _record(email, name, category="other", status="needs_review", route="rules",
                        notes=[f"email is longer than {MAX_EMAIL_CHARS} characters; not read"]), None
     # 3. injection guard: the model never sees a flagged email. The From header is screened with the rest
-    hits = guard.scan(email.subject, email.body, email.sender)
+    hits = [] if skip_guard else guard.scan(email.subject, email.body, email.sender)
     if hits:
         return _record(email, name, category="injection", status="quarantined", route="guard", notes=hits), None
     # 4. model: classify and extract, validated against the schema. A provider that stays down, or that refuses
@@ -245,8 +255,46 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
                    confidence=ex.confidence, fields=ex.fields()), action
 
 
+def release(conn: sqlite3.Connection, ref: str, provider, by: str, threshold: Decimal = APPROVAL_THRESHOLD,
+            sender_limit: Decimal = SENDER_LIMIT_24H, total_limit: Decimal = TOTAL_LIMIT_24H) -> dict:
+    """A person read a quarantined or needs_review email and says it is an ordinary one: process it now.
+
+    The guard is not run again; the model, the grounding check and the routing are. A payment or refund from a
+    released email is never executed on the spot: it goes to the approval queue whatever its amount. Returns the
+    record as stored. Raises store.StoreError when the record cannot be released.
+    """
+    row = store.find(conn, ref)
+    if row["status"] not in store.REVIEW_STATUSES:
+        raise store.StoreError(f"only quarantined and needs_review records can be released; {row['message_id']} "
+                               f"is {row['status']}")
+    if not by.strip():
+        raise store.StoreError("a review decision needs the name of the person who made it")
+    email = Email.model_validate({"id": row["message_id"], "received_at": row["received_at"], "from": row["sender"],
+                                  "subject": row["subject"], "body": row["body"] or ""})
+    if row["body"] is None or email.message_hash != row["message_hash"]:
+        raise store.StoreError("the text of this email is not stored whole (it is over the size limit, or the record "
+                               "is from an earlier version), so it cannot be released; read it at the source and "
+                               "dismiss it here")
+    record, action = decide(email, provider, CallStats(), threshold, skip_guard=True)
+    was = row["status"].replace("_", " ")
+    record["notes"] = [f"released by {by.strip()}; was {was}: {', '.join(json.loads(row['notes_json']))}",
+                       *record["notes"]]
+    if action is not None and action["type"] in store.MONEY_ACTIONS:
+        kind = "payment" if action["type"] == "schedule_payment" else "refund"
+        released = f"the email was released from {was} by a person"
+        action["hold_reason"] = (f"{action['hold_reason']}; {released}" if action["hold_reason"]
+                                 else f"{kind} held: {released}")
+    store.release(conn, record, action, by, sender_limit, total_limit)
+    stored = store.stored_action(conn, row["message_hash"])
+    return {"message_id": row["message_id"], "status": store.stored_record(conn, row["message_hash"])["status"],
+            "category": record["category"], "notes": record["notes"],
+            "action": None if stored is None else stored["action_type"],
+            "action_status": None if stored is None else stored["status"],
+            "held_because": None if stored is None else stored["reason"]}
+
+
 def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Decimal = APPROVAL_THRESHOLD,
-        sleep=None) -> RunStats:
+        sleep=None, sender_limit: Decimal = SENDER_LIMIT_24H, total_limit: Decimal = TOTAL_LIMIT_24H) -> RunStats:
     """Process the emails that are not stored yet.
 
     A request the provider refuses for its content (a bad request, a content filter) sends that email to review
@@ -255,9 +303,12 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
     failed before are tried after the fresh ones, so they cannot keep the rest of the inbox waiting.
 
     The run stops early, and stats.stopped says why, on a rejected API key or model id, after
-    MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails are refused
-    before the provider has accepted a single one and it then refuses the harmless PROBE email too: that is a
-    setting the provider rejects, not the emails. If it accepts the probe, the refused emails go to review.
+    MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails in a row are
+    refused, at the start of a run or in the middle of it, and the provider then refuses the harmless PROBE email
+    too: that is a setting the provider rejects or an account it has stopped serving (a used-up credit balance
+    is answered with the same HTTP 400), not the emails. Nothing is stored for them and the next run reads them
+    again. If it accepts the probe, the refused emails go to review. A refused email is stored only once the
+    provider has accepted a request after it, or at the end of a run with fewer than that many refusals waiting.
     """
     stats = RunStats()
     failed_before = store.retry_runs(conn)
@@ -271,7 +322,7 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
     todo.sort(key=lambda email: email.message_hash in failed_before)     # stable: fresh emails first
 
     def store_record(record: dict, action: dict | None) -> None:
-        if store.save(conn, record, action):
+        if store.save(conn, record, action, sender_limit, total_limit):
             stats.new += 1
         else:
             stats.skipped += 1
@@ -291,23 +342,20 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
         except ProviderRejected as exc:
             reached += 1
             in_a_row = 0
-            record = _record(email, provider.name, category="other", status="needs_review", route="model",
-                             notes=[str(exc)])
-            if accepted:
-                store_record(record, None)
-                continue
-            refused.append(record)
+            refused.append(_record(email, provider.name, category="other", status="needs_review", route="model",
+                                   notes=[str(exc)]))
             if len(refused) < MAX_EMAILS_WITHOUT_REPLY:
                 continue
-            # so many refusals and nothing accepted yet: is it these emails, or every request? Ask with our own.
+            # so many refusals in a row: is it these emails, or every request? Ask with our own.
             try:
                 extract(PROBE, provider, stats.model, **({"sleep": sleep} if sleep is not None else {}))
             except ProviderAuthError as exc:
                 stats.stopped = str(exc)
                 break
             except ProviderRejected:
-                stats.stopped = (f"the provider refused the first {len(refused)} emails it was sent and a test "
-                                 "email of our own; check the model id and its settings")
+                which = "the first" if not accepted else "the last"
+                stats.stopped = (f"the provider refused {which} {len(refused)} emails it was sent and a test "
+                                 "email of our own; check the model id, its settings and the account")
                 break
             except ProviderUnavailable:
                 stats.stopped = "the provider stopped replying"

@@ -134,3 +134,50 @@ def test_old_session_databases_are_removed_when_a_new_session_starts(tmp_path, m
     mine = os.path.dirname(at.session_state.db_path)
     assert not old.exists() and recent.exists() and os.path.dirname(mine) == str(sessions)
     assert os.path.basename(mine).startswith("session-") and os.path.isfile(at.session_state.db_path)
+
+
+def test_the_approver_can_read_the_email_and_the_page_keeps_its_key_outside_the_session_database():
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+    process(at, "Hello,\n\nMy order ORD-12345 arrived damaged. I would like a refund of $820.00 to card 4242.\n\nSam")
+    assert not at.exception and metric(at, "Waiting for approval") == "1"
+    assert any("to card 4242" in t.value for t in at.text)
+    source = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault(store.KEY_ENV, str(SESSIONS / "approval.key"))' in source
+
+
+def test_the_same_quote_request_pasted_twice_makes_one_lead():
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+    body = "Hello,\n\nCould you send a quote for 40 pallet jacks?\n\nRegards,\nSam Roe\nBuyer Ltd"
+    process(at, body, subject="Quote request")
+    assert json.loads(at.json[0].value)["action"] == "create_lead"
+    process(at, body, subject="Quote request")
+    again = json.loads(at.json[0].value)
+    assert (again["status"], again["action"]) == ("duplicate", None) and "custom-1" in again["notes"][-1]
+
+
+def test_a_session_cannot_paste_without_end(monkeypatch):
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+    at.session_state.custom_n = 100
+    process(at, "Hello, a quote please.")
+    assert not at.exception and any("limit" in w.value for w in at.warning)
+    assert metric(at, "Emails processed") == "0"
+
+
+def test_the_number_of_session_folders_is_capped(tmp_path):
+    import importlib.util
+    import os
+    import time
+
+    source = (ROOT / "app.py").read_text(encoding="utf-8")
+    code = source[source.index("def remove_old_sessions"):source.index("st.set_page_config")]
+    scope = {"Path": __import__("pathlib").Path, "shutil": __import__("shutil"), "time": time, "SESSIONS": tmp_path,
+             "SESSION_HOURS": 6, "MAX_SESSIONS": 3}
+    exec(code, scope)
+    for n in range(6):
+        folder = tmp_path / f"session-{n}"
+        folder.mkdir()
+        (folder / "session.db").write_text("x")
+        stamp = time.time() - 60 * (6 - n)                       # session-0 was used longest ago
+        os.utime(folder / "session.db", (stamp, stamp))
+    assert scope["remove_old_sessions"](tmp_path, 6, 3) == 3
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["session-3", "session-4", "session-5"]

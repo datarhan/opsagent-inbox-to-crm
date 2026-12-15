@@ -74,10 +74,11 @@ def test_cli_run_eval_approve_report(tmp_path, capsys):
     assert main(["approve", "--db", str(db), "--list"]) == 0
     listing = capsys.readouterr().out
     assert listing.startswith("[1] ")
+    shown = listing.split("hash ", 1)[1].split()[0]
 
-    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana"]) == 0
+    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 0
     assert "executed" in capsys.readouterr().out
-    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana"]) == 1
+    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 1
     assert "already decided" in capsys.readouterr().err
     assert main(["approve", "--db", str(db), "--id", "2"]) == 2
     capsys.readouterr()
@@ -161,7 +162,7 @@ def test_cli_lists_a_short_hash_and_checks_expect(tmp_path, capsys):
     assert main(["approve", "--db", str(db), "--id", "2", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 1
     assert "not the one you were shown" in capsys.readouterr().err
     assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 0
-    assert main(["approve", "--db", str(db), "--id", "2", "--decision", "reject", "--by", "Dana"]) == 0     # --id alone still works
+    assert main(["approve", "--db", str(db), "--id", "2", "--decision", "reject", "--by", "Dana"]) == 0     # a rejection needs no hash
 
 
 def test_cli_listing_cannot_be_rewritten_by_escape_codes_in_an_email(tmp_path, capsys):
@@ -173,7 +174,8 @@ def test_cli_listing_cannot_be_rewritten_by_escape_codes_in_an_email(tmp_path, c
     assert main(["approve", "--db", str(db), "--list"]) == 0
     listing = capsys.readouterr().out
     assert all(ch.isprintable() or ch == "\n" for ch in listing), repr(listing)
-    assert listing.count("\n") == 4 and "refund of USD 820.00 is over" in listing
+    # the row, the sender line, six lines of the text of the email, the payload and the hash
+    assert listing.count("\n") == 10 and "refund of USD 820.00 is over" in listing
 
 
 def test_a_queue_from_before_the_wider_hash_can_still_be_decided(tmp_path):

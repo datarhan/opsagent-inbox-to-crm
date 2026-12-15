@@ -29,6 +29,8 @@ def _patterns():
 #: patterns the code only ever tries at one known position (pattern.match(text, end_of_a_number)). An unanchored
 #: search with them is quadratic by nature (white space, then something), so they are timed the way they are used.
 AT_ONE_POSITION = {id(p) for p in (money._GOES_ON, money._WRAPPED, money._SUFFIX, money._MARK_AFTER)}
+#: tried only on the few characters before a number: pattern.search(text, start - 24, start)
+IN_A_WINDOW = {id(p): 24 for p in (money._MARK_BEFORE, money._PREFIX, money._TIMES_BEFORE)}
 
 
 @pytest.mark.parametrize("pattern", list({id(p.values[0]): p for p in _patterns()}.values()))
@@ -39,13 +41,16 @@ def test_every_module_level_pattern_is_quick_on_20000_spaces_tabs_and_newlines(p
     started = time.perf_counter()
     for filler in (" ", "\t", "\n", " \n", "\u00a0"):
         pad = filler * (PAD // len(filler))
-        if not anchored:
+        if not anchored and id(pattern) not in IN_A_WINDOW:
             pattern.search("".join(f"{word}{pad[:PAD // len(words)]}" for word in words) + "x")
         for word in words[:8]:
             for text in (f"{word}{pad}x", f"{word} date{pad}x", f"{pad}{word}"):
                 if anchored:
                     pattern.match(text)
                     pattern.match(text, len(word))
+                elif id(pattern) in IN_A_WINDOW:
+                    for end in range(len(word), len(text), 97):
+                        pattern.search(text, max(end - IN_A_WINDOW[id(pattern)], 0), end)
                 else:
                     pattern.search(text)
     assert time.perf_counter() - started < 2.0, pattern.pattern[:80]

@@ -14,6 +14,14 @@ from opsagent.schemas import Email  # noqa: E402
 DATA = ROOT / "data" / "emails.jsonl"
 
 
+@pytest.fixture(autouse=True)
+def approval_key_file(tmp_path_factory, monkeypatch):
+    """Each test gets its own approval key file: never the one in the home folder of whoever runs the tests."""
+    path = tmp_path_factory.mktemp("key") / "approval.key"
+    monkeypatch.setenv("OPSAGENT_APPROVAL_KEY_FILE", str(path))
+    return path
+
+
 @pytest.fixture
 def conn():
     c = store.connect(":memory:")

@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
+import unicodedata
 from datetime import date
 from email.utils import getaddresses
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+if "strict" not in inspect.signature(getaddresses).parameters:      # pragma: no cover
+    raise RuntimeError("opsagent needs a Python whose email.utils.getaddresses takes strict=True "
+                       "(a current patch release of 3.12 or later): the From header decides who gets paid")
 
 _ADDR_SPEC = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+")
 
@@ -19,6 +25,32 @@ _PLAIN_AMOUNT = re.compile(r"[0-9]{1,10}(?:\.[0-9]{1,2})?")
 
 Category = Literal["lead", "invoice", "support", "spam", "other"]
 IssueType = Literal["refund_request", "defect", "shipping", "account", "other"]
+
+
+def parse_address(raw: str) -> str:
+    """The one address in a From header, lower case, or "" when the header is not exactly one plain address.
+
+    Parsed strictly because the domain decides whether an invoice may be paid unattended: a header with two
+    addresses, stray brackets or anything else unusual yields no address, and so no automatic payment.
+    """
+    if any(ch in raw for ch in "\r\n\x00"):
+        return ""
+    parsed = getaddresses([raw], strict=True)
+    if len(parsed) != 1:
+        return ""
+    address = parsed[0][1].strip().lower()
+    if not _ADDR_SPEC.fullmatch(address) or raw.count("@") != 1 or raw.count("<") != raw.count(">") or raw.count("<") > 1:
+        return ""
+    return address
+
+
+def sender_key(raw: str) -> str:
+    """Who an email is from, for counting: the address, or the whole header in lower case when it has no one address."""
+    return parse_address(raw) or " ".join(raw.lower().split())
+
+
+def _flat(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 class Email(BaseModel):
@@ -37,23 +69,29 @@ class Email(BaseModel):
         raw = json.dumps([self.id, self.sender, self.subject, self.body], ensure_ascii=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    @field_validator("id", "received_at", "sender", "subject", "body")
+    @classmethod
+    def _storable(cls, v: str) -> str:
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("text has a character that cannot be stored (a lone surrogate)") from None
+        return v
+
+    @property
+    def content_key(self) -> str:
+        """The same for a resend of this email: sender address, subject and text without case and spacing.
+
+        The message id is left out on purpose. Mail servers deliver again under a new id and clients re-wrap
+        white space; that must not make a second lead or ticket.
+        """
+        raw = json.dumps([sender_key(self.sender), _flat(self.subject), _flat(self.body)], ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     @property
     def sender_address(self) -> str:
-        """The one address in the From header, lower case, or "" when the header is not exactly one plain address.
-
-        Parsed strictly because the domain decides whether an invoice may be paid unattended: a header with two
-        addresses, stray brackets or anything else unusual yields no address, and so no automatic payment.
-        """
-        raw = self.sender
-        if any(ch in raw for ch in "\r\n\x00"):
-            return ""
-        parsed = getaddresses([raw], strict=True)
-        if len(parsed) != 1:
-            return ""
-        address = parsed[0][1].strip().lower()
-        if not _ADDR_SPEC.fullmatch(address) or raw.count("@") != 1 or raw.count("<") != raw.count(">") or raw.count("<") > 1:
-            return ""
-        return address
+        """See parse_address."""
+        return parse_address(self.sender)
 
     @property
     def sender_domain(self) -> str:
@@ -119,18 +157,39 @@ class Extraction(BaseModel):
         return data
 
 
-def load_emails(path: str | Path) -> list[Email]:
-    emails = []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            if line.strip():
+def load_inbox(path: str | Path) -> tuple[list[Email], list[tuple[int, str]]]:
+    """The emails of a JSON Lines file, and the lines that are not one: (line number, what is wrong with it).
+
+    A bad line is skipped, not fatal: a byte-order mark at the start is fine, and a line that is not UTF-8, not
+    JSON, not an object or without one of id, from, subject and body is reported. No text of the line is repeated.
+    """
+    emails, bad = [], []
+    with open(path, "rb") as fh:
+        for number, raw in enumerate(fh, 1):
+            try:
+                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+            except UnicodeDecodeError:
+                bad.append((number, "not UTF-8 text"))
+                continue
+            if not line.strip():
+                continue
+            try:
                 emails.append(Email.model_validate_json(line))
-    return emails
+            except ValidationError as exc:
+                first = exc.errors(include_input=False, include_url=False)[0]
+                where = ".".join(str(part) for part in first["loc"])
+                bad.append((number, f"{where}: {first['msg']}" if where else first["msg"]))
+    return emails, bad
+
+
+def load_emails(path: str | Path) -> list[Email]:
+    """The emails of a file; lines that are not an email are left out (load_inbox says which)."""
+    return load_inbox(path)[0]
 
 
 def load_gold(path: str | Path) -> dict[str, dict]:
     gold = {}
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         for line in fh:
             if line.strip():
                 row = json.loads(line)

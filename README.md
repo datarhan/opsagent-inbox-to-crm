@@ -10,6 +10,9 @@ can trust it: typed output, a prompt-injection guard, idempotent writes, human a
 
 Everything runs offline with no API key.
 
+**Live page:** [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app) (process the sample inbox, approve or reject held payments,
+paste an email of your own).
+
 > **Read this first.** The default "model" is a scripted, rule-based provider, not an LLM. The 200 emails are
 > synthetic and were written for this demo, for a made-up tools distributor called Larkfield Tools. The numbers
 > below measure the pipeline around a model: validation, guards, routing and storage. They do not tell you how
@@ -256,7 +259,7 @@ live services, and no hosted-model results are reported here. Running them costs
 
 ## The demo page
 
-`streamlit run app.py` opens a page where you process the sample inbox, paste an email of your own, and approve
+Live at [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app); locally, `streamlit run app.py` opens a page where you process the sample inbox, paste an email of your own, and approve
 or reject what is waiting in the queue. It uses the scripted provider only, and each visitor gets a private
 database that is discarded at the end of the session. `Dockerfile` serves the same page on port 8501.
 

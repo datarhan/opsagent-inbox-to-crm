@@ -158,10 +158,8 @@ def test_whole_values_next_to_punctuation_are_grounded(conn):
 @pytest.mark.parametrize("shown", [
     "$100.00 as the deposit; the amount due is $4,800.00",   # the model picked the small one
     "$100.00 as the deposit; the amount due is $300.00",     # two different amounts, both small
-    "$100.00, or €100.00 if you prefer",                     # same number, two currencies
     "$100.00 (was $1.250,00)",                               # one amount cannot be read
     "$100.00 on top of the $12k already paid",
-    "$100.00, balance CHF 4,800.00",                         # a currency the demo does not handle
     "$100.00 as the deposit, of 4800 dollars in all",        # the currency as a word
     "$100.00 now. Amount due: 4,800.00",                     # no currency at all, after a label
     "$100.00 less the credit of ($300.00)",                  # accounting notation
@@ -344,3 +342,47 @@ def test_figures_stated_in_thousands_hold_the_payment(conn, scripted, note):
     pipeline.run([email], scripted, conn)
     assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
     assert "thousands or millions" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]
+
+
+#: a second currency that is not right next to the amount, or is written in a short or title-case form
+FAR_MARKERS = ["$480.00 CA", "$480.00 CDN", "$480.00 aus", "$480.00 Aus", "$480.00 NZ", "$480.00 hk", "$480.00 MX",
+               "$480.00 Cad", "$480.00 Mxn", "$480.00     CAD", "$480.00, payable in Canadian dollars",
+               "$480.00 net (currency: AUD)", "$480.00\nAll amounts in MXN", "$480.00\nCurrency: Hong Kong dollars",
+               "$480.00 for the lot, in pesos", "(prices in CAD) $480.00", "$480.00 or 440.00 €", "$480.00\ncad"]
+
+
+@pytest.mark.parametrize("text", FAR_MARKERS)
+def test_another_currency_on_the_same_or_the_next_line_holds_a_dollar_amount(text):
+    found = money.mentions(f"Amount due: {text}")
+    assert found and found[0].value is None, found
+
+
+@pytest.mark.parametrize("text", ["$480.00 can be paid by card", "$480.00\nSan Diego, CA 92101",
+                                  "$480.00 payable in US dollars", "$480.00 (USD)\nThank you",
+                                  "$480.00\nAll amounts in USD", "$480.00 for 40 pounds of steel"])
+def test_ordinary_text_on_the_line_does_not_hold_a_dollar_amount(text):
+    assert money.mentions(f"Amount due: {text}")[0].value == Decimal("480.00")
+
+
+@pytest.mark.parametrize("shown", ["$480.00 CDN", "$480.00 Cad", "$480.00, payable in Canadian dollars",
+                                   "$480.00\nAll amounts in MXN"])
+def test_a_dollar_amount_with_another_currency_nearby_is_never_paid_as_usd(conn, scripted, shown):
+    pipeline.run([invoice(shown, "inv"), refund(shown, "ref")], scripted, conn)
+    assert [r[0] for r in conn.execute("SELECT status FROM actions ORDER BY id")] == ["pending_approval"] * 2
+
+
+def test_many_dollar_amounts_on_one_long_line_are_read_in_linear_time():
+    started = time.perf_counter()
+    money.mentions("$5.00 " * 16_000 + "CAD")
+    money.mentions("$5.00 cad " * 10_000)
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("shown", ["$100.00, or €100.00 if you prefer",          # same number, two currencies
+                                   "$100.00, balance CHF 4,800.00"])             # a currency the demo does not handle
+def test_a_dollar_amount_beside_another_currency_is_not_an_amount_the_model_can_pick(conn, shown):
+    """The dollar amount is no longer read with certainty, so the model's 100.00 is not found in the email: the
+    record goes to review and nothing is paid or queued."""
+    pipeline.run([invoice(shown, "inv")], model_invoice(amount=100.00), conn)
+    assert conn.execute("SELECT status FROM records").fetchone()[0] == "needs_review"
+    assert conn.execute("SELECT count(*) FROM actions").fetchone()[0] == 0

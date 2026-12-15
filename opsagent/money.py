@@ -11,6 +11,8 @@ value None, so that the payment or refund waits for a person:
 - a second currency next to the amount that is not the one already read: "$480.00 CAD", "CAD $480.00", "$480.00 MXN",
   "$480.00 Canadian dollars", "€480.00 USD". "$" is also the sign of the peso and of a dozen other dollars, so a
   dollar amount is read as USD only when nothing next to it says otherwise ("$480.00 USD" and "USD $480.00" are read);
+  A dollar-sign amount is also not read when another currency is named anywhere on its line or on the next one
+  ("$480.00, payable in Canadian dollars", "$480.00" and under it "All amounts in MXN");
 - a credit, a unit price or a range: "$480.00 CR", "$48.00 each", "$48.00/unit", "10 x $48.00", "$100.00 to 400.00";
 - a number with no currency right after an amount label: "amount due: 4,800.00";
 - an amount that goes on after the part that parses: more digits behind a separator ("$4;800.00", "$400, 000.00",
@@ -29,7 +31,7 @@ and tests/test_money.py time it on 20,000 and 100,000 characters of digits, sepa
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -93,16 +95,25 @@ _ALSO_WORDS = frozenset("ALL ANG BAM BOB COP CUP DOP GEL LAK MAD MOP MUR PAB PEN
 _PLACE = (r"(?:Canadian|Australian|Mexican|New[ \u00a0]Zealand|Singapore(?:an)?|Hong[ \u00a0]Kong|Taiwan(?:ese)?|Jamaican"
           r"|Bahamian|Barbadian|Belize(?:an)?|Bermudian|Brunei|Cayman|Fijian|Guyanese|Liberian|Namibian|Surinamese"
           r"|Trinidad(?:ian)?|Argentine|Chilean|Colombian|Cuban|Dominican|Philippine|Uruguayan|Swiss|Brazilian)")
-_MONEY_WORD = (r"(?:dollars?|bucks?|euros?|pounds?(?:[ \u00a0]sterling)?|sterling|quid|francs?|yen|yuan|renminbi|rupees?"
-               r"|pesos?|reais|rand|kron[aeo]r?|zloty|baht|dirhams?|riyals?|shekels?|lira|rubles?|roubles?|won)")
+_MONEY_WORD = (r"(?:dollars?|bucks?|euros?|pounds?(?![ \u00a0]of\b)(?:[ \u00a0]sterling)?|sterling|quid|francs?|yen|yuan"
+               r"|renminbi|rupees?|pesos?|reais|kron[aeo]r?|zloty|baht|dirhams?|riyals?|shekels?|lira|rubles?|roubles?)")
+#: short forms of a country in front of or behind a dollar amount: "CA $480.00", "$480.00 CDN"
+_SHORT = r"(?:CA|CAN|CDN|AU|AUS|NZ|HK|MX|SG|NT|TW)"
 #: a second currency right before the currency sign or code of an amount: "CAD $480.00", "Canadian $480.00"
 _MARK_BEFORE = re.compile(
-    rf"(?:(?<![A-Za-z])(?:(?P<us>US|U\.S\.)|(?P<place>{_PLACE}(?:[ \u00a0]dollars?)?|CA|CAN|CDN|AU|AUS|NZ|HK|MX|SG|NT|TW)"
+    rf"(?:(?<![A-Za-z])(?:(?P<us>US|U\.S\.)|(?P<place>{_PLACE}(?:[ \u00a0]dollars?)?|{_SHORT})"
     rf"|(?P<code>[A-Za-z]{{3}}))|(?P<sign>{_SIGN}))[)\]]?[ \u00a0\t]{{0,2}}\Z", re.I)
 #: a second currency right after the number: "$480.00 CAD", "$480.00 (CAD)", "$480.00 in AUD", "$480.00 pesos"
 _MARK_AFTER = re.compile(
     rf"[ \u00a0\t]{{0,2}}[(\[]?(?:in[ \u00a0])?(?:(?P<word>(?:(?P<us>US|U\.S\.)[ \u00a0])?(?:(?P<place>{_PLACE})[ \u00a0])?"
-    rf"(?P<unit>{_MONEY_WORD})|(?P<bare>{_PLACE}))(?![A-Za-z])|(?P<code>[A-Za-z]{{3}})(?![A-Za-z])|(?P<sign>{_SIGN}))", re.I)
+    rf"(?P<unit>{_MONEY_WORD})|(?P<bare>{_PLACE})|(?P<short>{_SHORT}))(?![A-Za-z])|(?P<code>[A-Za-z]{{3}})(?![A-Za-z])"
+    rf"|(?P<sign>{_SIGN}))", re.I)
+#: any currency marker, wherever it stands. A dollar amount is read as USD only when no other currency is named on
+#: its line or on the next one ("$480.00, payable in Canadian dollars", "$480.00" and below it "All amounts in MXN").
+#: The short forms are left out here: "CA" two words on is California.
+_ANY_MARK = re.compile(
+    rf"(?<![A-Za-z])(?:(?P<word>(?:(?P<us>US|U\.S\.)[ \u00a0])?(?:(?P<place>{_PLACE})[ \u00a0])?(?P<unit>{_MONEY_WORD})"
+    rf"|(?P<bare>{_PLACE}))|(?P<code>[A-Za-z]{{3}}))(?![A-Za-z])|(?P<sign>{_SIGN})", re.I)
 _WORD_CURRENCY = {"dollar": "USD", "buck": "USD", "euro": "EUR", "pound": "GBP", "sterling": "GBP", "quid": "GBP"}
 #: figures given in thousands or millions: "(all figures in thousands)", "in $000s", "(000s)"
 _SCALE = re.compile(
@@ -121,9 +132,11 @@ def _named(m: re.Match) -> str | None:
     if groups.get("code"):
         code = groups["code"]
         upper = code.upper()
-        if upper not in _ISO or not (code.isupper() or (code.islower() and upper not in _ALSO_WORDS)):
+        if upper not in _ISO or (upper in _ALSO_WORDS and not code.isupper()):
             return None                             # an ordinary word: "the", "for", "Ron", "all"
         return upper
+    if groups.get("short"):
+        return None if groups["short"] == "can" else "other"    # "$480.00 can be paid by card"
     if groups.get("sign"):
         return _READ.get(groups["sign"], "other")
     if groups.get("place") or groups.get("bare"):
@@ -139,6 +152,28 @@ def _second_currency(text: str, start: int, end: int, currency: str | None) -> b
     before = _MARK_BEFORE.search(text, max(start - 24, 0), start)
     after = _MARK_AFTER.match(text, end)
     return any(m is not None and _named(m) not in (None, currency) for m in (before, after))
+
+
+class _Nearby:
+    """Where the text names a currency other than USD, found once, so that each dollar amount is checked without
+    reading the text again: is one of them on the amount's line or on the next?"""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.marks: list[int] | None = None
+        self.breaks: list[int] = []
+
+    def other_currency(self, start: int) -> bool:
+        if self.marks is None:
+            self.marks = [m.start() for m in _ANY_MARK.finditer(self.text) if _named(m) not in (None, "USD")]
+            self.breaks = [m.start() for m in re.finditer("\n", self.text)]
+        if not self.marks:
+            return False
+        line = bisect_right(self.breaks, start)
+        first = self.breaks[line - 1] + 1 if line else 0
+        last = self.breaks[line + 1] if line + 1 < len(self.breaks) else len(self.text)
+        i = bisect_left(self.marks, first)
+        return i < len(self.marks) and self.marks[i] < last
 
 
 class Mention(NamedTuple):
@@ -162,6 +197,7 @@ def _mention(text: str, start: int, end: int, number: str, mark: str, plain: boo
 def mentions(text: str) -> list[Mention]:
     """Every amount of money in the text, in order."""
     found, ends = [], {}
+    nearby = _Nearby(text)
     free_until = -1          # end of the last number that could take a currency standing after it
     for run in _RUN.finditer(text):
         start, end = run.span()
@@ -173,7 +209,8 @@ def mentions(text: str) -> list[Mention]:
             taken = free_until >= 0 and text[free_until:prefix.start()] in ("", " ", "\u00a0")
             plain = (len(prefix["gap"]) <= 1 and not prefix["minus"] and not taken
                      and not _TIMES_BEFORE.search(text, max(prefix.start() - 8, 0), prefix.start())
-                     and not _second_currency(text, prefix.start(), end, _READ.get(prefix["mark"].upper())))
+                     and not _second_currency(text, prefix.start(), end, _READ.get(prefix["mark"].upper()))
+                     and not (prefix["mark"] == "$" and nearby.other_currency(prefix.start())))
             found.append(_mention(text, prefix.start(), end, run.group(0), prefix["mark"], plain))
             free_until = -1
             continue

@@ -1,5 +1,6 @@
 """Amounts: read plain and comma-grouped numbers exactly, and give no value for anything else."""
 import json
+import time
 from decimal import Decimal
 
 import pytest
@@ -203,3 +204,63 @@ def test_a_refund_that_names_no_order_waits_for_a_person():
 def test_a_small_amount_that_is_not_read_with_certainty_waits(conn, scripted, shown):
     pipeline.run([invoice(shown, "inv"), refund(shown, "ref")], scripted, conn)
     assert [r[0] for r in conn.execute("SELECT status FROM actions ORDER BY id")] == ["pending_approval"] * 2
+
+
+#: an amount that goes on after the part that parses. Each of these was once read as the small number in front.
+CUT_DOWN = [
+    "$4<b>,800.00</b>", "$499<!-- -->000.00", "$4*800", "$4;800.00", "USD 4|800.00", "$400, 000.00",
+    "$400,\n000.00", "$400 thousand", "$2 million", "$5 k", "€450 thousand", "$4<span>800</span>.00", "$400 K",
+    "$4:800", "$4\"800", "$4/800", "$400. 000", "$  4,800.00", "$400  000", "$3 bn", "$4 grand", "$4&#44;800.00",
+    "5 thousand dollars", "5k dollars", "480 thousand EUR", "$400 Million",
+]
+
+
+@pytest.mark.parametrize("text", CUT_DOWN)
+def test_an_amount_that_goes_on_is_recognised_but_not_read(text):
+    found = money.mentions(f"Amount due: {text}")
+    assert found and all(m.value is None for m in found), found
+
+
+@pytest.mark.parametrize("text,value", [("$450.00/unit x 100 units", "450.00"), ("$20.00.\n\n3 items", "20.00"),
+                                        ("$20.00 (3 items)", "20.00"), ("$20.00, thanks", "20.00"),
+                                        ("$20.00 minimum", "20.00"), ("$20.00 by 3 March", "20.00")])
+def test_ordinary_text_after_an_amount_does_not_hide_it(text, value):
+    assert [m.value for m in money.mentions(f"We paid {text}")] == [Decimal(value)]
+
+
+def test_a_no_break_space_between_amount_and_currency_is_read():
+    assert [m.value for m in money.mentions("Amount due: 1,250.00\u00a0USD")] == [Decimal("1250.00")]
+    assert [m.value for m in money.mentions("Amount due: EUR\u00a0480.00")] == [Decimal("480.00")]
+    assert [m.value for m in money.mentions("Amount due: 5\u00a0thousand\u00a0dollars")] == [None]
+
+
+def test_a_currency_between_two_numbers_belongs_to_neither():
+    assert [m.value for m in money.mentions("We ordered 480 EUR 2 pallets")] == [None]
+
+
+@pytest.mark.parametrize("shown", CUT_DOWN + ["<b>$</b>4,800.00 (pay $480.00 now as deposit)",
+                                              "&#36;4,800.00 (pay $480.00 now as deposit)",
+                                              "$480.00<!-- of $4,800.00 -->", "$480.00<br>"])
+def test_an_amount_with_a_hidden_remainder_waits_for_a_person(conn, scripted, shown):
+    """End to end, from an approved vendor's own domain and for a refund: pending approval, never executed."""
+    pipeline.run([invoice(shown, "inv"), refund(shown, "ref")], scripted, conn)
+    rows = [tuple(r) for r in conn.execute("SELECT action_type, status FROM actions ORDER BY id")]
+    assert rows == [("schedule_payment", "pending_approval"), ("issue_refund", "pending_approval")]
+
+
+def test_markup_holds_the_payment_even_when_the_model_reads_a_clean_small_amount(conn):
+    shown = "<b>$</b>4,800.00 (pay $480.00 now as deposit)"
+    pipeline.run([invoice(shown)], model_invoice(amount=480.00), conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+    assert "HTML markup" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]
+
+
+@pytest.mark.parametrize("body", ["refund $5.00 " + "1 " * 50_000, "$1 " * 33_000, "1,000.00 USD " * 8_000,
+                                  "total 1,000.00 " * 7_000, "INV-1 2 " * 12_000, "1," * 50_000 + " USD",
+                                  "amount due: " * 9_000, "$" + "1 " * 50_000])
+def test_reading_amounts_takes_time_in_step_with_the_length(body):
+    """100 KB of digits and separators used to take minutes: every number was tried again from every position."""
+    assert len(body) >= 90_000
+    started = time.perf_counter()
+    money.mentions(body)
+    assert time.perf_counter() - started < 1.0

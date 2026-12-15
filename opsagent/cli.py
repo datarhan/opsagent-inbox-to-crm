@@ -50,10 +50,22 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--id", type=int, help="queue id to decide")
     ap.add_argument("--decision", choices=("approve", "reject"))
     ap.add_argument("--by", help="name of the person deciding")
+    ap.add_argument("--expect", metavar="HASH", help="the hash --list showed for this id; the decision is refused "
+                    "if the queued action is no longer that one")
 
     rep = sub.add_parser("report", help="print counts from the database as JSON")
     rep.add_argument("--db", default=DEFAULT_DB)
+    rep.add_argument("--threshold", type=_threshold, default=APPROVAL_THRESHOLD,
+                     help="the limit used for over_limit_executed_without_approval")
     return p
+
+
+def _shown(text) -> str:
+    """Text from an email, safe to print: control and invisible characters (ESC, CR, direction marks) become "?".
+
+    A subject with terminal escape codes could otherwise erase or rewrite the lines an approver reads.
+    """
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         conn = store.connect(args.db)
         stats = pipeline.run(load_emails(args.input), get_provider(args.provider), conn, args.threshold)
-        print(json.dumps({"run": stats.as_dict(), "database": store.summary(conn)}, indent=2))
+        print(json.dumps({"run": stats.as_dict(), "database": store.summary(conn, args.threshold)}, indent=2))
+        if stats.stopped:
+            print(f"run stopped early: {stats.stopped}. Emails not stored are read again on the next run.",
+                  file=sys.stderr)
+            return 1
         return 0
     if args.command == "eval":
         if not Path(args.input).is_file():
@@ -88,16 +104,17 @@ def main(argv: list[str] | None = None) -> int:
             if not rows:
                 print("approval queue is empty")
             for r in rows:
-                print(f"[{r['id']}] {r['action_type']}  {r['reason']}\n     from {r['sender']}: {r['subject']}\n"
-                      f"     {r['payload_json']}")
+                print(f"[{r['id']}] {r['action_type']}  {_shown(r['reason'])}\n"
+                      f"     from {_shown(r['sender'])}: {_shown(r['subject'])}\n"
+                      f"     {_shown(r['payload_json'])}\n     hash {r['shown_hash'][:store.SHORT_HASH]}")
                 if r["same_as"]:
-                    print(f"     same invoice or order as: {r['same_as']}")
+                    print(f"     same invoice or order as: {_shown(r['same_as'])}")
             return 0
         if not args.decision or not args.by:
             print("deciding needs --decision approve|reject and --by NAME", file=sys.stderr)
             return 2
         try:
-            result = store.decide(conn, args.id, args.decision, args.by)
+            result = store.decide(conn, args.id, args.decision, args.by, args.expect)
         except store.ApprovalError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -107,6 +124,6 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(args.db).is_file():
             print(f"database not found: {args.db} (run the pipeline first)", file=sys.stderr)
             return 2
-        print(json.dumps(store.summary(store.connect(args.db)), indent=2))
+        print(json.dumps(store.summary(store.connect(args.db), args.threshold), indent=2))
         return 0
     return 2

@@ -6,6 +6,10 @@ APPROVAL_THRESHOLD = Decimal("500.00")
 #: a classification below this confidence is not acted on
 MIN_CONFIDENCE = 0.5
 
+#: an email with more characters than this (sender, subject and body together) is not read by the guard, the
+#: money parser or a model: it goes to review. The checks are linear in the length; the cap bounds the work per email.
+MAX_EMAIL_CHARS = 20_000
+
 #: the one form an invoice number and an order id must have before money moves without a person. ASCII digits
 #: only: the duplicate check relies on one invoice or order having one spelling.
 INVOICE_NUMBER_FORMAT = r"INV-[0-9]{4,6}"

@@ -1,7 +1,12 @@
 """The one prompt every provider gets."""
 from __future__ import annotations
 
+import re
+
 from opsagent.schemas import Email
+
+#: the delimiter tags in any case and spacing. Escaped in every field, so no part of an email can close the block.
+_DELIMITER = re.compile(r"<(\s*/?\s*email\s*)>", re.I)
 
 SYSTEM = (
     "You sort inbound business email for Larkfield Tools, a tools distributor. "
@@ -16,10 +21,18 @@ SYSTEM = (
 )
 
 
+def _escape(text: str) -> str:
+    return _DELIMITER.sub(r"&lt;\1&gt;", text)
+
+
+def _one_line(text: str) -> str:
+    """A header field on one line: a line break in it would start a new header, or end the headers."""
+    return _escape(" ".join(text.splitlines()))
+
+
 def build_user(email: Email) -> str:
-    body = email.body.replace("</email>", "&lt;/email&gt;")
-    subject = email.subject.replace("\n", " ")
-    return f"<email>\nFrom: {email.sender}\nSubject: {subject}\n\n{body}\n</email>"
+    return (f"<email>\nFrom: {_one_line(email.sender)}\nSubject: {_one_line(email.subject)}\n\n"
+            f"{_escape(email.body)}\n</email>")
 
 
 def parse_user(user: str) -> tuple[str, str, str]:

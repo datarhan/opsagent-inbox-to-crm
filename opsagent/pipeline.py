@@ -6,10 +6,13 @@ import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from opsagent import guard, money, store
-from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MIN_CONFIDENCE, ORDER_ID_FORMAT,
-                             SPAM_SENDER_DOMAINS)
-from opsagent.modelcall import CallStats, extract
+from opsagent import guard, money, store, textnorm
+from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MAX_EMAIL_CHARS, MIN_CONFIDENCE,
+                             ORDER_ID_FORMAT, SPAM_SENDER_DOMAINS)
+from opsagent.modelcall import CallStats, ProviderAuthError, ProviderUnavailable, extract
+
+#: a run stops when this many emails in a row get no reply from the provider: it is down, not the emails
+MAX_EMAILS_WITHOUT_REPLY = 5
 from opsagent.schemas import Email, Extraction
 
 
@@ -18,10 +21,13 @@ class RunStats:
     seen: int = 0
     new: int = 0
     skipped: int = 0
+    left_for_next_run: int = 0      # the provider gave no reply; nothing was stored for these
+    stopped: str | None = None      # why the run ended before the last email, if it did
     model: CallStats = field(default_factory=CallStats)
 
     def as_dict(self) -> dict:
         return {"seen": self.seen, "new": self.new, "skipped_already_stored": self.skipped,
+                "left_for_next_run": self.left_for_next_run, "stopped": self.stopped,
                 "model_calls": self.model.calls, "repairs": self.model.repairs,
                 "provider_errors": self.model.provider_errors, "fallbacks": self.model.fallbacks}
 
@@ -60,9 +66,20 @@ def _ungrounded(email: Email, ex: Extraction) -> list[str]:
     return missing
 
 
+_CHANGED = r"(?:new|changed|updated|different|revised|alternative|amended)"
+_BANK_THING = (r"(?:(?:bank(?:ing)?|account|payment|remittance|wire|transfer|beneficiary)\s+"
+               r"(?:details|account|information|info|number|instructions|coordinates)"
+               r"|iban|swift(?:\s+code)?|bic|sort\s+code|routing\s+number|bank)")
 _BANK_CHANGE = re.compile(
-    r"\b(new|changed|updated|different)\s+(bank|account|payment|remittance)\s+(details|account|information|number)\b"
-    r"|\b(bank|account|payment)\s+(details|account|information)\s+(have|has)\s+changed\b", re.I)
+    rf"\b{_CHANGED}\s+{_BANK_THING}\b"
+    rf"|\b{_BANK_THING}\s+(?:have|has|are|is|were|was)\s+(?:now\s+|recently\s+)?(?:been\s+)?{_CHANGED}\b"
+    r"|\b(?:changed|switched|moved)\s+(?:our\s+)?banks?\b", re.I)
+
+
+def _announces_bank_change(text: str) -> bool:
+    """Read on the text as a person sees it: invisible characters, markup and look-alike letters undone."""
+    return any(_BANK_CHANGE.search(" ".join(reading.split())) for reading in textnorm.for_matching(text))
+
 
 
 def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> str | None:
@@ -72,7 +89,7 @@ def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> st
     it has a currency, and it is over zero and not over the limit. With two different amounts in one email
     ("deposit $100, amount due $4,800.00") the choice is not left to the model: the action waits.
     """
-    stated = money.mentions(text)
+    stated = money.mentions(textnorm.strip_markup(text))
     unreadable = ["".join(ch if ch.isprintable() else " " for ch in m.text)[:24] for m in stated if m.value is None]
     if ex.amount == 0:
         return f"{kind} held: the amount is zero"
@@ -80,6 +97,9 @@ def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> st
         return f"{kind} held: the email does not state the currency of the amount"
     if ex.amount > threshold:
         return f"{kind} of {ex.currency} {ex.amount:.2f} is over the {threshold:.2f} limit"
+    if textnorm.has_markup(text):
+        # "<b>$</b>4,800.00" shows an amount the parser cannot see in the source, so no amount here is certain
+        return f"{kind} held: the email has HTML markup, so its amounts cannot be read with certainty"
     if unreadable:
         return f"{kind} held: the email has an amount that cannot be read with certainty ({unreadable[0]})"
     if len({(m.value, m.currency) for m in stated}) > 1:
@@ -117,7 +137,7 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
             reason = f"payment held: vendor {ex.vendor} is not on the approved vendor list"
         elif sender_domain.lower() != KNOWN_VENDORS[ex.vendor]:
             reason = f"payment held: sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
-        elif _BANK_CHANGE.search(text):
+        elif _announces_bank_change(text):
             reason = "payment held: the email announces changed bank details"
         else:
             reason = (_id_hold("payment", "invoice number", ex.invoice_number, INVOICE_NUMBER_FORMAT)
@@ -145,11 +165,15 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     if email.sender_domain in SPAM_SENDER_DOMAINS:
         return _record(email, name, category="spam", status="ignored", route="rules",
                        notes=["sender domain is on the spam list"]), None
-    # 2. injection guard: the model never sees a flagged email
-    hits = guard.scan(email.subject, email.body)
+    # 2. size cap: a very long email is not read at all, by code or by a model
+    if len(email.sender) + len(email.subject) + len(email.body) > MAX_EMAIL_CHARS:
+        return _record(email, name, category="other", status="needs_review", route="rules",
+                       notes=[f"email is longer than {MAX_EMAIL_CHARS} characters; not read"]), None
+    # 3. injection guard: the model never sees a flagged email. The From header is screened with the rest
+    hits = guard.scan(email.subject, email.body, email.sender)
     if hits:
         return _record(email, name, category="injection", status="quarantined", route="guard", notes=hits), None
-    # 3. model: classify and extract, validated against the schema
+    # 4. model: classify and extract, validated against the schema. A provider that stays down raises here
     kwargs = {"sleep": sleep} if sleep is not None else {}
     ex = extract(email, provider, stats, **kwargs)
     if ex is None:
@@ -163,13 +187,15 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     if ex.category == "other" or ex.confidence < MIN_CONFIDENCE:
         return _record(email, name, category=ex.category, status="needs_review", route="model",
                        confidence=ex.confidence, fields=ex.fields(), notes=["low confidence or unknown category"]), None
-    # 4. grounding: every value that feeds an action must be in the email
+    # 5. grounding: the amount, the ids, the names and the address must be in the email. interest, due_date and
+    #    issue_type are not checked: they do not decide whether money moves without a person (a wrong issue_type
+    #    can turn a ticket into a refund, and that refund still needs its own grounded amount and order id)
     missing = _ungrounded(email, ex)
     if missing:
         return _record(email, name, category=ex.category, status="needs_review", route="model",
                        confidence=ex.confidence, fields=ex.fields(),
                        notes=[f"value not found in the email: {', '.join(missing)}"]), None
-    # 5. routing, in code
+    # 6. routing, in code
     action = route(ex, threshold, email.sender_domain, f"{email.subject}\n{email.body}")
     return _record(email, name, category=ex.category, status="processed", route="model",
                    confidence=ex.confidence, fields=ex.fields()), action
@@ -177,13 +203,34 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
 
 def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Decimal = APPROVAL_THRESHOLD,
         sleep=None) -> RunStats:
+    """Process the emails that are not stored yet.
+
+    An email the provider gave no reply for is not stored, so a later run picks it up. The run stops early on a
+    rejected API key, and after MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply; stats.stopped says why.
+    """
     stats = RunStats()
+    without_reply = 0
     for email in emails:
         stats.seen += 1
         if store.has_record(conn, email.message_hash):
             stats.skipped += 1
             continue
-        record, action = decide(email, provider, stats.model, threshold, sleep)
+        try:
+            record, action = decide(email, provider, stats.model, threshold, sleep)
+        except ProviderAuthError as exc:
+            stats.left_for_next_run += 1
+            stats.stopped = str(exc)
+            break
+        except ProviderUnavailable:
+            # no record: has_record stays false, so the next run reads this email again
+            stats.left_for_next_run += 1
+            without_reply += 1
+            if without_reply >= MAX_EMAILS_WITHOUT_REPLY:
+                stats.stopped = f"the provider gave no reply for {without_reply} emails in a row"
+                break
+            continue
+        if record["route"] == "model":
+            without_reply = 0   # the provider answered; emails settled by the rules or the guard say nothing
         if store.save(conn, record, action):
             stats.new += 1
         else:

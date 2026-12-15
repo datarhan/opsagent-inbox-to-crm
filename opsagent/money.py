@@ -8,14 +8,21 @@ value None, so that the payment or refund waits for a person:
 - another number format or something glued to it: "$1.250,00", "$1 250.00", "$1,25", "$5k", "-$50.00", "US$480";
 - an amount wrapped in parentheses, the accounting notation for a credit: "($300.00)";
 - another currency, as a code, a symbol or a word: "CHF 4,800.00", "¥48000", "4800 dollars", "300 euros";
-- a number with no currency right after an amount label: "amount due: 4,800.00".
+- a number with no currency right after an amount label: "amount due: 4,800.00";
+- an amount that goes on after the part that parses: more digits behind a separator ("$4;800.00", "$400, 000.00",
+  "USD 4|800.00"), a multiplier word ("$400 thousand", "$2 million", "$5 k", "5 thousand dollars") or HTML markup
+  ("$4<b>,800.00</b>", "$499<!-- -->000.00").
 
 A number is never cut down to the part that happens to parse: a wrong, smaller amount could be paid without a
 person, a missing one cannot.
+
+The text is read in one pass: the numbers are found first, then each is checked for a currency before or after it.
+The time taken grows in step with the length of the text.
 """
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from decimal import Decimal
 from typing import NamedTuple
 
@@ -29,19 +36,32 @@ _WORD = (r"(?:(?:US|U\.S\.|Canadian|Australian|Swiss)\s)?(?:dollars?|bucks?|euro
          r"|yuan|rupees?|kron[aeo]r?|zloty)")
 #: digit groups joined by single separators, so that "1 250.00" and "1.250,00" are seen whole and then refused
 _NUMBER = r"\d+(?:[.,'’\s]\d+)*"
-_MENTION = re.compile(
-    rf"(?P<mark>(?<![A-Za-z])(?:{_CODE})|{_SIGN})[  ]?(?P<number>[-−–]?{_NUMBER})"
-    rf"|(?<![\w.,'’\-−–])(?P<number2>{_NUMBER})[  ]?"
-    rf"(?:(?P<mark2>{_CODE}|{_SIGN})(?![A-Za-z]|[  ]?\d)|(?P<word>{_WORD})(?![A-Za-z]))", re.I)
+_RUN = re.compile(_NUMBER)
+#: a space or a no-break space
+_SP = r"[ \u00a0]"
+#: a multiplier after a number: "$400 thousand" is not 400
+_MULTIPLIER = r"(?:k|thousands?|grand|hundred|m|mn|mio|mil|millions?|bn|billions?|lakhs?|crores?)\b"
+#: the currency right before a number. More than one space or a minus between them: seen, not read
+_PREFIX = re.compile(rf"(?P<mark>(?<![A-Za-z])(?:{_CODE})|{_SIGN})(?P<gap>[ \u00a0\t]{{0,6}})(?P<minus>[-−–]?)\Z", re.I)
+#: the currency right after a number, with an optional multiplier between them
+_SUFFIX = re.compile(
+    rf"{_SP}?(?P<times>{_MULTIPLIER}{_SP}?)?"
+    rf"(?:(?P<mark>{_CODE}|{_SIGN})(?![A-Za-z]|{_SP}?\d)|(?P<word>{_WORD})(?![A-Za-z]))", re.I)
+#: what may not stand before a number that has its currency after it: part of an id, a name or a longer number
+_GLUED = re.compile(r"[\w.,'’\-−–]")
+#: the amount goes on after the part that parses: a separator and more digits, a multiplier word, or markup
+_GOES_ON = re.compile(
+    rf"[.,;:*|/\\'’\"][^\S\n]*\n?[^\S\n]*\d|[^\S\n]{{2,}}\d|[^\S\n]*{_MULTIPLIER}"
+    r"|[^\S\n]*(?:<[A-Za-z/!]|&#?\w+;)", re.I)
 #: a number with no currency right after a label. After the weaker labels it must look like money (4,800 or 12.50),
 #: so that "a total of 40 units", "Total: 2.5 kg" and "refund of 2 items" are left alone.
 _LABELLED = re.compile(
-    rf"\b(?:(?:amount|total|balance)\s+(?:due|payable|owed|outstanding)|(?:grand|invoice)\s+total)\s*(?:is|of|:)?\s*(?P<any>{_NUMBER})"
+    rf"\b(?:(?:amount|total|balance)\s+(?:due|payable|owed|outstanding)|(?:grand|invoice)\s+total)\s*(?:is|of|:)?\s*(?P<any>\d)"
     rf"|\b(?:total|balance|refund|charged(?:\s+me)?|paid)\s*(?:is|of|:)?\s*(?P<money>\d{{1,3}}(?:[.,]\d{{3}})+(?:[.,]\d{{2}})?(?!\d)|\d+[.,]\d{{2}}(?!\d))", re.I)
 _READABLE = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?")
 #: what may stand directly before and after an amount; a letter, a minus or an invisible character may not
 _BEFORE = "([{<>\"'“‘*:=|"
-_AFTER = ".,;:!?)]}<>\"'”’*/|"
+_AFTER = ".,;:!?)]}>\"'”’*/|"
 
 
 class Mention(NamedTuple):
@@ -51,19 +71,49 @@ class Mention(NamedTuple):
     currency: str | None
 
 
+def _mention(text: str, start: int, end: int, number: str, mark: str, plain: bool) -> Mention:
+    currency = _READ.get(mark.upper())
+    before, after = text[max(start - 1, 0):start], text[end:end + 1]
+    certain = (plain and currency and _READABLE.fullmatch(number) and (before, after) != ("(", ")")
+               and (not before or before.isspace() or before in _BEFORE)
+               and (not after or after.isspace() or after in _AFTER)
+               and not _GOES_ON.match(text, end))
+    return Mention(start, text[start:end], Decimal(number.replace(",", "")) if certain else None, currency)
+
+
 def mentions(text: str) -> list[Mention]:
     """Every amount of money in the text, in order."""
-    found = []
-    for m in _MENTION.finditer(text):
-        mark, number = m["mark"] or m["mark2"] or m["word"], m["number"] or m["number2"]
-        currency = _READ.get(mark.upper())
-        before, after = text[max(m.start() - 1, 0):m.start()], text[m.end():m.end() + 1]
-        certain = (currency and _READABLE.fullmatch(number) and (before, after) != ("(", ")")
-                   and (not before or before.isspace() or before in _BEFORE)
-                   and (not after or after.isspace() or after in _AFTER))
-        found.append(Mention(m.start(), m.group(0), Decimal(number.replace(",", "")) if certain else None, currency))
+    found, ends = [], {}
+    free_until = -1          # end of the last number that could take a currency standing after it
+    for run in _RUN.finditer(text):
+        start, end = run.span()
+        ends[start] = end
+        prefix = _PREFIX.search(text, max(start - 12, 0), start)
+        glued = bool(start and _GLUED.match(text, start - 1))
+        if prefix:
+            # "480 EUR 2 items": the currency could belong to either number, so the amount is not read
+            taken = free_until >= 0 and text[free_until:prefix.start()] in ("", " ", "\u00a0")
+            found.append(_mention(text, prefix.start(), end, run.group(0), prefix["mark"],
+                                  len(prefix["gap"]) <= 1 and not prefix["minus"] and not taken))
+            free_until = -1
+            continue
+        gap = re.search(r"\s", run.group(0))
+        free_until = end if not glued or gap else -1
+        if glued:
+            # "INV-12345 500 USD": the id is not part of the amount; read on from the first gap
+            if not gap:
+                continue
+            start += gap.end()
+        suffix = _SUFFIX.match(text, end)
+        if suffix:
+            found.append(_mention(text, start, suffix.end(), text[start:end], suffix["mark"] or suffix["word"],
+                                  not suffix["times"]))
+    starts = [x.start for x in found]
+    labelled = []
     for m in _LABELLED.finditer(text):
         group = "any" if m["any"] else "money"
-        if not any(x.start <= m.start(group) < x.start + len(x.text) for x in found):
-            found.append(Mention(m.start(group), m[group], None, None))
-    return sorted(found, key=lambda x: x.start)
+        at = m.start(group)
+        i = bisect_right(starts, at) - 1
+        if i < 0 or at >= found[i].start + len(found[i].text):
+            labelled.append(Mention(at, text[at:ends.get(at, m.end(group))], None, None))
+    return sorted(found + labelled, key=lambda x: x.start)

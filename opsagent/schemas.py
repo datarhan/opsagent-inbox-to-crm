@@ -14,6 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _ADDR_SPEC = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+")
 
+#: a float is checked in the form Python prints it, so 4800.5 and 100.0 pass and 1e+22 does not
+_PLAIN_AMOUNT = re.compile(r"[0-9]{1,10}(?:\.[0-9]{1,2})?")
+
 Category = Literal["lead", "invoice", "support", "spam", "other"]
 IssueType = Literal["refund_request", "defect", "shipping", "account", "other"]
 
@@ -77,6 +80,26 @@ class Extraction(BaseModel):
     order_id: str | None = None
     issue_type: IssueType | None = None
 
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _a_number(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("confidence must be a number from 0 to 1")
+        return v
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _plain_decimal(cls, v):
+        """Digits with at most two decimals. "1e2", "NaN", true and "1,250.00" are refused, not interpreted."""
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)):
+            raise ValueError("amount must be a plain decimal number")
+        text = v.strip() if isinstance(v, str) else (repr(v) if isinstance(v, float) else str(v))
+        if not _PLAIN_AMOUNT.fullmatch(text):
+            raise ValueError("amount must be a plain decimal number, for example 1250.00")
+        return Decimal(text)
+
     @field_validator("contact_email", "company", "interest", "vendor", "invoice_number", "order_id")
     @classmethod
     def _short_text(cls, v: str | None) -> str | None:
@@ -85,8 +108,8 @@ class Extraction(BaseModel):
         v = v.strip()
         if not v:
             return None
-        if len(v) > 120 or "\n" in v:
-            raise ValueError("field must be one short line")
+        if len(v) > 120 or not v.isprintable():
+            raise ValueError("field must be one short line of printable characters")
         return v
 
     def fields(self) -> dict:

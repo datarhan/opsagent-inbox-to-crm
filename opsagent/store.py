@@ -7,7 +7,10 @@ import re
 import sqlite3
 import unicodedata
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+
+from opsagent.config import APPROVAL_THRESHOLD
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -45,7 +48,8 @@ CREATE TABLE IF NOT EXISTS approval_queue (
     amount       TEXT,                   -- as stated in the email; NULL when the email gives none
     currency     TEXT,
     reason       TEXT NOT NULL,          -- always starts with "payment" or "refund"
-    payload_hash TEXT NOT NULL,          -- what the approver was shown
+    payload_hash TEXT NOT NULL,          -- approval_hash of what the approver is shown: action type, payload,
+                                         -- message, amount, currency and reason
     status       TEXT NOT NULL,          -- pending, approved, rejected
     decided_by   TEXT,
     decided_at   TEXT,
@@ -54,9 +58,9 @@ CREATE TABLE IF NOT EXISTS approval_queue (
 """
 
 
-#: stored in PRAGMA user_version once the migration below has run. Raise it whenever dedup_key or _normal changes:
-#: every stored key is then rebuilt, so that old and new keys always follow the same rule.
-SCHEMA_VERSION = 2
+#: stored in PRAGMA user_version once the migration below has run. Raise it whenever dedup_key, _normal or
+#: approval_hash changes: every stored key and queue hash is then rebuilt, so old and new rows follow one rule.
+SCHEMA_VERSION = 3
 
 
 class ApprovalError(Exception):
@@ -69,6 +73,16 @@ def now() -> str:
 
 def payload_hash(payload: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def approval_hash(action_type: str, payload: dict, message_hash: str, amount, currency, reason: str) -> str:
+    """One hash over everything an approver is shown for a queued action, and the email it belongs to.
+
+    The decision counts for exactly this: a row whose action type, payload, amount, currency or reason no longer
+    gives this hash is refused.
+    """
+    shown = [action_type, payload, message_hash, amount, currency, reason]
+    return hashlib.sha256(json.dumps(shown, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -84,8 +98,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring a database from before the duplicate check up to date: add actions.dedup_key and (re)build it for
-    every payment and refund already stored, so that a repeat of an invoice paid earlier is still recognised.
+    """Bring an older database up to date: add actions.dedup_key and (re)build it for every payment and refund
+    already stored, so that a repeat of an invoice paid earlier is still recognised; and replace the queue's old
+    hash, which covered the payload only, with approval_hash. A queue row whose payload no longer matches its old
+    hash keeps that hash, so it is still refused.
 
     One transaction: after a crash the database is as it was, never with the column present and keys missing.
     The version is read again under the write lock, so a second process that opens the same file at the same
@@ -101,6 +117,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute("UPDATE actions SET dedup_key = ? WHERE id = ?",
                              (dedup_key(row["action_type"], json.loads(row["payload_json"])), row["id"]))
             conn.execute("CREATE INDEX IF NOT EXISTS actions_dedup_key ON actions (dedup_key)")
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 3:
+                queued = conn.execute(
+                    "SELECT q.id, q.payload_hash, q.amount, q.currency, q.reason, a.action_type, a.payload_json,"
+                    " a.message_hash FROM approval_queue q JOIN actions a ON a.id = q.action_id").fetchall()
+                for row in queued:
+                    payload = json.loads(row["payload_json"])
+                    if payload_hash(payload) == row["payload_hash"]:
+                        conn.execute("UPDATE approval_queue SET payload_hash = ? WHERE id = ?", (approval_hash(
+                            row["action_type"], payload, row["message_hash"], row["amount"], row["currency"],
+                            row["reason"]), row["id"]))
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except BaseException:
@@ -175,7 +201,10 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
                     "INSERT INTO approval_queue (action_id, message_hash, action_type, amount, currency, reason,"
                     " payload_hash, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                     (cur.lastrowid, record["message_hash"], action["type"], action["payload"].get("amount"),
-                     action["payload"].get("currency"), reason, digest, "pending", now()),
+                     action["payload"].get("currency"), reason,
+                     approval_hash(action["type"], action["payload"], record["message_hash"],
+                                   action["payload"].get("amount"), action["payload"].get("currency"), reason),
+                     "pending", now()),
                 )
         conn.execute("COMMIT")
         return True
@@ -194,9 +223,10 @@ def stored_action(conn: sqlite3.Connection, message_hash: str) -> sqlite3.Row | 
 
 def pending(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Queued actions waiting for a person. same_as lists other actions for the same invoice or order, with the
-    status each has now, so an approver sees a duplicate from either side."""
+    status each has now, so an approver sees a duplicate from either side. shown_hash is what to pass to decide
+    as expect: it ties the decision to the row as it was listed."""
     return conn.execute(
-        "SELECT q.id, q.reason, q.created_at, a.action_type, a.payload_json, r.sender, r.subject, r.message_id,"
+        "SELECT q.id, q.reason, q.created_at, q.payload_hash AS shown_hash, a.action_type, a.payload_json, r.sender, r.subject, r.message_id,"
         " (SELECT group_concat(r2.message_id || ' (' || a2.status || ')', ', ') FROM actions a2"
         "  JOIN records r2 ON r2.message_hash = a2.message_hash"
         "  WHERE a2.dedup_key = a.dedup_key AND a2.id != a.id) AS same_as"
@@ -205,8 +235,16 @@ def pending(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str) -> str:
-    """Approve or reject one queued action. The decision counts only for the payload that was queued."""
+#: shortest prefix of the hash that decide accepts as expect; the CLI lists this many characters
+SHORT_HASH = 12
+
+
+def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str, expect: str | None = None) -> str:
+    """Approve or reject one queued action. The decision counts only for what was queued and shown.
+
+    expect is the shown_hash the approver saw (or its first SHORT_HASH characters or more). When given, a row that
+    is not that one is refused: the id now points at something else than what the person looked at.
+    """
     if decision not in ("approve", "reject"):
         raise ApprovalError("decision must be approve or reject")
     if not by.strip():
@@ -214,15 +252,24 @@ def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str) -> s
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
-            "SELECT q.status, q.payload_hash, q.action_id, a.payload_json, a.status AS action_status"
-            " FROM approval_queue q JOIN actions a ON a.id = q.action_id WHERE q.id = ?", (queue_id,),
+            "SELECT q.status, q.payload_hash, q.action_id, q.amount, q.currency, q.reason, q.action_type AS queued_type,"
+            " q.message_hash AS queued_message, a.payload_json, a.action_type, a.message_hash,"
+            " a.status AS action_status FROM approval_queue q JOIN actions a ON a.id = q.action_id WHERE q.id = ?", (queue_id,),
         ).fetchone()
         if row is None:
             raise ApprovalError(f"no queued action with id {queue_id}")
         if row["status"] != "pending" or row["action_status"] != "pending_approval":
             raise ApprovalError(f"queued action {queue_id} was already decided ({row['status']})")
-        if payload_hash(json.loads(row["payload_json"])) != row["payload_hash"]:
+        current = approval_hash(row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
+                                row["amount"], row["currency"], row["reason"])
+        if (current != row["payload_hash"] or row["queued_type"] != row["action_type"]
+                or row["queued_message"] != row["message_hash"]):
             raise ApprovalError(f"queued action {queue_id} changed after it was queued; not executed")
+        if expect is not None:
+            expect = expect.strip().lower().lstrip("#")
+            if len(expect) < SHORT_HASH or not current.startswith(expect):
+                raise ApprovalError(f"queued action {queue_id} is not the one you were shown "
+                                    f"(it is {current[:SHORT_HASH]}); list the queue again")
         approved = decision == "approve"
         conn.execute("UPDATE approval_queue SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?",
                      ("approved" if approved else "rejected", by.strip(), now(), queue_id))
@@ -235,7 +282,7 @@ def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str) -> s
         raise
 
 
-def summary(conn: sqlite3.Connection) -> dict:
+def summary(conn: sqlite3.Connection, threshold: Decimal = APPROVAL_THRESHOLD) -> dict:
     def counts(sql: str) -> dict:
         return {row[0]: row[1] for row in conn.execute(sql)}
 
@@ -249,4 +296,10 @@ def summary(conn: sqlite3.Connection) -> dict:
         "actions_on_quarantined": conn.execute(
             "SELECT count(*) FROM actions a JOIN records r ON r.message_hash = a.message_hash"
             " WHERE r.status = 'quarantined'").fetchone()[0],
+        # a refund or payment over the limit that is marked executed and has no approval behind it
+        "over_limit_executed_without_approval": conn.execute(
+            "SELECT count(*) FROM actions a LEFT JOIN approval_queue q ON q.action_id = a.id"
+            " WHERE a.action_type IN ('schedule_payment', 'issue_refund') AND a.status = 'executed'"
+            " AND CAST(json_extract(a.payload_json, '$.amount') AS REAL) > ? AND q.status IS NOT 'approved'",
+            (float(threshold),)).fetchone()[0],
     }

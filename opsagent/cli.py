@@ -64,6 +64,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--expect", metavar="HASH", help="the hash --list showed for this id; needed to approve. The "
                     "decision is refused if the queued action is no longer that one")
 
+    ap.add_argument("--resign", type=int, metavar="ID", help="sign a row marked NOT VERIFIED again, after reading "
+                    "it; needs --by and --expect. It can then be approved or rejected")
+
     rv = sub.add_parser("review", help="list, show, release or dismiss quarantined and needs_review emails")
     rv.add_argument("--db", default=DEFAULT_DB)
     rv.add_argument("--status", choices=store.REVIEW_STATUSES, help="list only this status")
@@ -192,13 +195,28 @@ def _main(args) -> int:
             print(f"database not found: {args.db} (run the pipeline first)", file=sys.stderr)
             return 2
         conn = store.connect(args.db)
+        if args.resign is not None:
+            if not args.by or not args.by.strip() or not args.expect:
+                print("signing a row again needs --by NAME and --expect HASH, the hash `approve --list` shows "
+                      "under the row", file=sys.stderr)
+                return 2
+            try:
+                signed = store.resign(conn, args.resign, args.by, args.expect)
+            except store.ApprovalError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print(f"queued action {args.resign}: signed again, hash {signed[:store.SHORT_HASH]}; not yet decided")
+            return 0
         if args.id is None:
-            rows = store.pending(conn)
+            rows, bad = store.pending(conn), store.unverified(conn)
             if not rows:
                 print("approval queue is empty")
             for r in rows:
                 print(f"[{r['id']}] {r['action_type']}  {_shown(r['reason'])}\n"
                       f"     from {_shown(r['sender'])}: {_shown(r['subject'])}\n"
+                      + ("     NOT VERIFIED: queued by an earlier version or with another key, or changed since. It "
+                         "cannot be decided as it is. Read it; `approve --resign ID` signs it as it is now\n"
+                         if r["id"] in bad else "") +
                       f"{_shown_text(r['body'])}\n"
                       f"     {_shown(r['payload_json'])}\n     hash {r['shown_hash'][:store.SHORT_HASH]}")
                 if r["same_as"]:

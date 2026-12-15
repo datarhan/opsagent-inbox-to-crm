@@ -11,7 +11,6 @@ no third party.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import tempfile
 import time
@@ -36,9 +35,6 @@ SESSION_HOURS = 6
 MAX_SESSIONS = 200
 #: emails one session may paste; with the 200 of the sample inbox that bounds the size of a session database
 MAX_PASTED = 100
-
-# approvals on this page are keyed with a file next to the session folders, not inside any session database
-os.environ.setdefault(store.KEY_ENV, str(SESSIONS / "approval.key"))
 
 
 def remove_old_sessions(root: Path = SESSIONS, hours: float = SESSION_HOURS, keep: int = MAX_SESSIONS) -> int:

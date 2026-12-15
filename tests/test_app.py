@@ -136,13 +136,11 @@ def test_old_session_databases_are_removed_when_a_new_session_starts(tmp_path, m
     assert os.path.basename(mine).startswith("session-") and os.path.isfile(at.session_state.db_path)
 
 
-def test_the_approver_can_read_the_email_and_the_page_keeps_its_key_outside_the_session_database():
+def test_the_approver_can_read_the_email():
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
     process(at, "Hello,\n\nMy order ORD-12345 arrived damaged. I would like a refund of $820.00 to card 4242.\n\nSam")
     assert not at.exception and metric(at, "Waiting for approval") == "1"
     assert any("to card 4242" in t.value for t in at.text)
-    source = (ROOT / "app.py").read_text(encoding="utf-8")
-    assert 'os.environ.setdefault(store.KEY_ENV, str(SESSIONS / "approval.key"))' in source
 
 
 def test_the_same_quote_request_pasted_twice_makes_one_lead():

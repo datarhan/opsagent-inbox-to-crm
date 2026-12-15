@@ -178,22 +178,22 @@ def test_cli_listing_cannot_be_rewritten_by_escape_codes_in_an_email(tmp_path, c
     assert listing.count("\n") == 10 and "refund of USD 820.00 is over" in listing
 
 
-def test_a_queue_from_before_the_wider_hash_can_still_be_decided(tmp_path):
-    """Version 2 stored a hash of the payload only. On opening, pending rows get the new hash in the migration."""
+def test_a_queue_from_before_the_keyed_hash_is_decided_only_after_a_person_signs_it_again(tmp_path):
+    """Version 2 stored a hash of the payload only. The upgrade signs nothing: a person reads each row first."""
     db = tmp_path / "old.db"
     conn = store.connect(db)
     pipeline.run(load_emails(DATA), ScriptedProvider(), conn)
     conn.execute("UPDATE approval_queue SET payload_hash = (SELECT payload_hash FROM actions WHERE id = action_id)")
-    conn.execute("UPDATE actions SET payload_json = json_set(payload_json, '$.amount', '1.00')"
-                 " WHERE id = (SELECT action_id FROM approval_queue WHERE id = 2)")       # tampered before the upgrade
     conn.execute("PRAGMA user_version = 2")
     conn.close()
 
     conn = store.connect(db)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
-    assert store.decide(conn, 1, "approve", "Dana", expect=store.pending(conn)[0]["shown_hash"]) == "executed"
+    shown = store.pending(conn)[0]["shown_hash"]
     with pytest.raises(store.ApprovalError, match="changed after it was queued"):
-        store.decide(conn, 2, "approve", "Dana")
+        store.decide(conn, 1, "approve", "Dana", expect=shown)
+    signed = store.resign(conn, 1, "Dana", expect=shown)
+    assert store.decide(conn, 1, "approve", "Dana", expect=signed) == "executed"
 
 
 def test_report_counts_over_limit_actions_executed_without_approval(tmp_path, capsys):

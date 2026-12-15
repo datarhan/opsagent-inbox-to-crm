@@ -282,9 +282,20 @@ def test_a_database_from_the_first_two_commits_is_migrated(tmp_path, scripted):
     assert [(r["message_id"], r["action_type"]) for r in rows] == [("old-wait", "issue_refund"), ("old-bent", "issue_refund")]
     queue = conn.execute("SELECT message_hash, action_type, amount, currency FROM approval_queue ORDER BY id").fetchone()
     assert tuple(queue) == ("h-wait", "issue_refund", "820.00", "USD")
-    assert store.decide(conn, rows[0]["id"], "approve", "Dana", expect=rows[0]["shown_hash"]) == "executed"
-    with pytest.raises(store.ApprovalError, match="changed after it was queued"):       # tampered before the upgrade
-        store.decide(conn, rows[1]["id"], "approve", "Dana")
+    # rows queued before approvals were keyed are not trusted, changed or not: a person signs each one again
+    assert store.unverified(conn) == {rows[0]["id"], rows[1]["id"]}
+    for row in rows:
+        with pytest.raises(store.ApprovalError, match="changed after it was queued"):
+            store.decide(conn, row["id"], "approve", "Dana", expect=row["shown_hash"])
+    with pytest.raises(store.ApprovalError, match="hash"):
+        store.resign(conn, rows[0]["id"], "Dana", expect="0" * 12)
+    store.resign(conn, rows[0]["id"], "Dana", expect=rows[0]["shown_hash"])
+    again = store.pending(conn)[0]
+    assert again["shown_hash"] != rows[0]["shown_hash"] and "signed again by Dana" in again["reason"]
+    assert store.unverified(conn) == {rows[1]["id"]}
+    with pytest.raises(store.ApprovalError, match="verifies"):                          # nothing to sign again
+        store.resign(conn, again["id"], "Dana", expect=again["shown_hash"])
+    assert store.decide(conn, again["id"], "approve", "Dana", expect=again["shown_hash"]) == "executed"
     pipeline.run([invoice(1, "$80.00")], scripted, conn)                                # a repeat of the paid invoice
     assert "possible duplicate" in conn.execute("SELECT reason FROM approval_queue ORDER BY id DESC").fetchone()[0]
     conn.close()
@@ -301,6 +312,78 @@ def test_a_database_written_by_a_newer_version_is_refused(tmp_path, capsys):
     assert main(["report", "--db", str(db)]) == 2
     assert "newer version" in capsys.readouterr().err
     assert sqlite3.connect(db).execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION + 5
+
+
+@pytest.mark.parametrize("version", [0, 1, 3])
+def test_lowering_the_schema_version_does_not_get_a_changed_row_signed(tmp_path, scripted, version):
+    """Whoever can write the database can write its version too. The upgrade must not sign rows for them."""
+    db = tmp_path / "o.db"
+    conn = store.connect(db)
+    pipeline.run([make_email("Hello,\n\nOrder ORD-12345 arrived damaged. Please refund $820.00.\n\nSam")], scripted, conn)
+    conn.close()
+    raw = sqlite3.connect(db)
+    payload = json.loads(raw.execute("SELECT payload_json FROM actions").fetchone()[0])
+    payload["amount"] = "99999.00"
+    raw.execute("UPDATE actions SET payload_json = ?", (json.dumps(payload, sort_keys=True),))
+    raw.execute("UPDATE approval_queue SET payload_hash = ?, amount = '99999.00'", (store.payload_hash(payload),))
+    raw.execute(f"PRAGMA user_version = {version}")
+    raw.commit()
+    raw.close()
+    conn = store.connect(db)
+    row = store.pending(conn)[0]
+    assert row["shown_hash"] == store.payload_hash(payload) and store.unverified(conn) == {row["id"]}
+    with pytest.raises(store.ApprovalError, match="not executed"):
+        store.decide(conn, row["id"], "approve", "Dana", expect=row["shown_hash"])
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+
+
+def test_cli_marks_a_row_that_does_not_verify_and_signs_it_again_only_when_told(tmp_path, capsys):
+    db = tmp_path / "first.db"
+    first_commit_database(db)
+    assert main(["approve", "--db", str(db), "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert listing.count("NOT VERIFIED") == 2
+    shown = listing.split("hash ", 1)[1].split()[0]
+    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 1
+    capsys.readouterr()
+    assert main(["approve", "--db", str(db), "--resign", "1", "--by", "Dana"]) == 2            # needs the hash
+    assert main(["approve", "--db", str(db), "--resign", "1", "--by", "Dana", "--expect", shown]) == 0
+    capsys.readouterr()
+    assert main(["approve", "--db", str(db), "--list"]) == 0
+    listing = capsys.readouterr().out
+    assert listing.count("NOT VERIFIED") == 1 and "signed again by Dana" in listing
+    shown = listing.split("hash ", 1)[1].split()[0]
+    assert main(["approve", "--db", str(db), "--id", "1", "--decision", "approve", "--by", "Dana", "--expect", shown]) == 0
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid"), reason="POSIX permissions")
+@pytest.mark.parametrize("spoil", ["key is a link", "key readable by others", "folder open to others", "folder is a link"])
+def test_a_key_file_someone_else_could_have_written_or_read_is_refused(tmp_path, monkeypatch, spoil):
+    import os
+    folder = tmp_path / "keys"
+    monkeypatch.setenv("OPSAGENT_APPROVAL_KEY_FILE", str(folder / "approval.key"))
+    store.load_key()                                                # made on first use
+    assert folder.stat().st_mode & 0o777 == 0o700 and (folder / "approval.key").stat().st_mode & 0o777 == 0o600
+    if spoil == "key is a link":
+        (folder / "real.key").write_text((folder / "approval.key").read_text())
+        os.chmod(folder / "real.key", 0o600)
+        (folder / "approval.key").unlink()
+        (folder / "approval.key").symlink_to(folder / "real.key")
+    elif spoil == "key readable by others":
+        os.chmod(folder / "approval.key", 0o644)
+    elif spoil == "folder open to others":
+        os.chmod(folder, 0o755)
+    else:
+        folder.rename(tmp_path / "elsewhere")
+        folder.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(store.StoreError, match="approval key"):
+        store.load_key()
+
+
+def test_the_page_keeps_its_key_in_the_default_folder_not_in_the_shared_temporary_one():
+    source = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "approval.key" not in source and "KEY_ENV" not in source
+    assert store.key_path().parent.name == ".opsagent" or "OPSAGENT_APPROVAL_KEY_FILE" in __import__("os").environ
 
 
 # --- M8: bad input lines -------------------------------------------------------------------------------------

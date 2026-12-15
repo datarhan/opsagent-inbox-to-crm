@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -109,29 +110,49 @@ def key_path() -> Path:
     return Path(os.environ.get(KEY_ENV) or Path.home() / ".opsagent" / "approval.key")
 
 
-def load_key() -> bytes:
-    """The secret the approval hashes are keyed with: a file outside the database, made on first use, mode 0600.
+def _private(path: Path, what: str) -> None:
+    """Refuse a key file or its folder that someone else could have written, read or swapped for a link."""
+    if not hasattr(os, "geteuid"):                  # no POSIX owner and mode to check
+        return
+    info = os.lstat(path)
+    wanted = stat.S_ISDIR if what == "folder" else stat.S_ISREG
+    if not wanted(info.st_mode):
+        raise StoreError(f"the approval key {what} {path} is a link or not a plain {what}; not used")
+    if info.st_uid != os.geteuid():
+        raise StoreError(f"the approval key {what} {path} belongs to another user; not used")
+    if info.st_mode & 0o077:
+        raise StoreError(f"the approval key {what} {path} is open to other users (mode {info.st_mode & 0o777:o}); "
+                         f"not used. It must be {'700' if what == 'folder' else '600'}")
 
-    Someone who can write the database but cannot read this file cannot make a queued row that will be approved.
-    Losing the file means every pending approval is refused, which is the safe direction.
+
+def load_key() -> bytes:
+    """The secret the approval hashes are keyed with: a file outside the database, made on first use.
+
+    The folder is made with mode 0700 and the file with 0600. Before every use both are checked: not a link,
+    owned by this user, no permission for group or others. Anything else is refused, so a key in a folder
+    others can write (a shared temporary folder) is never trusted. Someone who can write the database but not
+    read this file cannot make a queued row that will be approved. Losing the file means every pending approval
+    is refused, which is the safe direction.
     """
     path = key_path()
+    folder = path.parent
     try:
-        text = path.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
+        if not os.path.lexists(folder):
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        _private(folder, "folder")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:                     # another process made it in this instant
-            text = path.read_text(encoding="ascii").strip()
-        except OSError as exc:
-            raise StoreError(f"the approval key file {path} cannot be created ({exc}); set {KEY_ENV}") from exc
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            pass
         else:
-            text = secrets.token_hex(32)
             with os.fdopen(fd, "w", encoding="ascii") as fh:
-                fh.write(text + "\n")
+                fh.write(secrets.token_hex(32) + "\n")
+        _private(path, "file")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, encoding="ascii") as fh:
+            text = fh.read(4096).strip()
     except (OSError, UnicodeError) as exc:
-        raise StoreError(f"the approval key file {path} cannot be read ({exc})") from exc
+        raise StoreError(f"the approval key file {path} cannot be made or read ({exc}); set {KEY_ENV}") from exc
     if not re.fullmatch(r"(?:[0-9a-f]{2}){32,}", text):
         raise StoreError(f"{path} does not hold an approval key (64 hexadecimal characters)")
     return bytes.fromhex(text)
@@ -160,12 +181,6 @@ def approval_hash(key: bytes, action_type: str, payload: dict, message_hash: str
     shown = [action_type, payload, message_hash, amount, currency, reason, sender, subject, body]
     raw = json.dumps(shown, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")
     return hmac.new(key, raw, hashlib.sha256).hexdigest()
-
-
-def _hash_before_the_key(action_type: str, payload: dict, message_hash: str, amount, currency, reason: str) -> str:
-    """The queue hash of schema version 3, for the migration only."""
-    shown = [action_type, payload, message_hash, amount, currency, reason]
-    return hashlib.sha256(json.dumps(shown, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -215,8 +230,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
       invoice paid earlier is still recognised;
     - records gets the columns for the email text, the sender address, the content key and the reviewer. Old
       rows have no text; their sender address is filled in;
-    - every pending queue row whose old hash still matches its content gets the keyed hash. A row that was
-      changed keeps its old hash, so it is still refused.
+    - queue rows are left as they are. A row queued before approvals were keyed has no valid keyed hash and
+      is refused until a person reads it and signs it again (resign). Nothing here signs a row: the schema
+      version is stored in the database, and whoever can change a row can lower the version too.
 
     One transaction: after a crash the database is as it was. The version is read again under the write lock, so
     a second process that opens the same file at the same moment waits, then finds the work done.
@@ -239,16 +255,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
             for row in conn.execute("SELECT message_hash, sender FROM records WHERE sender_address IS NULL").fetchall():
                 conn.execute("UPDATE records SET sender_address = ? WHERE message_hash = ?",
                              (sender_key(row["sender"]), row["message_hash"]))
-            queued = conn.execute(
-                "SELECT q.id, q.payload_hash, q.amount, q.currency, q.reason, a.action_type, a.payload_json,"
-                " a.message_hash, r.sender, r.subject, r.body FROM approval_queue q JOIN actions a ON a.id = q.action_id"
-                " JOIN records r ON r.message_hash = a.message_hash WHERE q.status = 'pending'").fetchall()
-            for row in queued:
-                payload = json.loads(row["payload_json"])
-                shown = (row["action_type"], payload, row["message_hash"], row["amount"], row["currency"], row["reason"])
-                if row["payload_hash"] in (payload_hash(payload), _hash_before_the_key(*shown)):
-                    conn.execute("UPDATE approval_queue SET payload_hash = ? WHERE id = ?", (approval_hash(
-                        _key(conn), *shown, row["sender"], row["subject"], row["body"]), row["id"]))
             conn.execute("CREATE INDEX IF NOT EXISTS actions_dedup_key ON actions (dedup_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS records_content_key ON records (content_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS actions_money_executed ON actions (executed_at)"
@@ -515,6 +521,64 @@ def pending(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+_QUEUED = ("SELECT q.id, q.status, q.payload_hash, q.reason, q.action_id, q.amount, q.currency,"
+           " q.action_type AS queued_type, q.message_hash AS queued_message, a.payload_json, a.action_type,"
+           " a.message_hash, a.status AS action_status, r.sender, r.subject, r.body FROM approval_queue q"
+           " JOIN actions a ON a.id = q.action_id JOIN records r ON r.message_hash = a.message_hash")
+
+
+def _verifies(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    current = approval_hash(_key(conn), row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
+                            row["amount"], row["currency"], row["reason"], row["sender"], row["subject"], row["body"])
+    return (hmac.compare_digest(current, row["payload_hash"]) and row["queued_type"] == row["action_type"]
+            and row["queued_message"] == row["message_hash"])
+
+
+def unverified(conn: sqlite3.Connection) -> set[int]:
+    """Ids of pending queue rows that would be refused: queued by a version before the key, queued with another
+    key, or changed since."""
+    return {row["id"] for row in conn.execute(_QUEUED + " WHERE q.status = 'pending'").fetchall()
+            if not _verifies(conn, row)}
+
+
+def resign(conn: sqlite3.Connection, queue_id: int, by: str, expect: str) -> str:
+    """A person has read a pending row that does not verify, as it is now, and signs it with the key.
+
+    This is the only way such a row becomes approvable, and only a person at the command line starts it. expect
+    is the hash the list showed for the row. The reason records who signed; the approval is a separate step.
+    Returns the new hash.
+    """
+    if not by.strip():
+        raise ApprovalError("signing a row again needs the name of the person who read it")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(_QUEUED + " WHERE q.id = ?", (queue_id,)).fetchone()
+        if row is None:
+            raise ApprovalError(f"no queued action with id {queue_id}")
+        if row["status"] != "pending" or row["action_status"] != "pending_approval":
+            raise ApprovalError(f"queued action {queue_id} was already decided ({row['status']})")
+        if _verifies(conn, row):
+            raise ApprovalError(f"queued action {queue_id} verifies as it is; nothing to sign again")
+        expect = (expect or "").strip().lower().lstrip("#")
+        if len(expect) < SHORT_HASH or not row["payload_hash"].startswith(expect):
+            raise ApprovalError(f"queued action {queue_id} does not have the hash you were shown; list the queue again")
+        payload = json.loads(row["payload_json"])
+        amount, currency = payload.get("amount"), payload.get("currency")
+        amount = None if amount is None else str(amount)
+        reason = (f"{row['reason']}; signed again by {by.strip()} on {now()[:10]}: it did not verify "
+                  "(queued by an earlier version or with another key, or changed since)")
+        signed = approval_hash(_key(conn), row["action_type"], payload, row["message_hash"], amount, currency, reason,
+                               row["sender"], row["subject"], row["body"])
+        conn.execute("UPDATE approval_queue SET payload_hash = ?, reason = ?, amount = ?, currency = ?, action_type = ?,"
+                     " message_hash = ? WHERE id = ?",
+                     (signed, reason, amount, currency, row["action_type"], row["message_hash"], queue_id))
+        conn.execute("COMMIT")
+        return signed
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 #: shortest prefix of the hash that decide accepts as expect; the CLI lists this many characters
 SHORT_HASH = 12
 
@@ -533,13 +597,7 @@ def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str, expe
         raise ApprovalError("a decision needs the name of the person who made it")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        row = conn.execute(
-            "SELECT q.status, q.payload_hash, q.action_id, q.amount, q.currency, q.reason, q.action_type AS queued_type,"
-            " q.message_hash AS queued_message, a.payload_json, a.action_type, a.message_hash,"
-            " a.status AS action_status, r.sender, r.subject, r.body FROM approval_queue q"
-            " JOIN actions a ON a.id = q.action_id JOIN records r ON r.message_hash = a.message_hash WHERE q.id = ?",
-            (queue_id,),
-        ).fetchone()
+        row = conn.execute(_QUEUED + " WHERE q.id = ?", (queue_id,)).fetchone()
         if row is None:
             raise ApprovalError(f"no queued action with id {queue_id}")
         if row["status"] != "pending" or row["action_status"] != "pending_approval":
@@ -547,8 +605,7 @@ def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str, expe
         current = approval_hash(_key(conn), row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
                                 row["amount"], row["currency"], row["reason"], row["sender"], row["subject"],
                                 row["body"])
-        if (current != row["payload_hash"] or row["queued_type"] != row["action_type"]
-                or row["queued_message"] != row["message_hash"]):
+        if not _verifies(conn, row):
             raise ApprovalError(f"queued action {queue_id} changed after it was queued, or the approval key is not "
                                 "the one it was queued with; not executed")
         if expect is not None:

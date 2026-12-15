@@ -270,12 +270,47 @@ def test_refused_emails_at_the_head_of_the_inbox_do_not_stop_the_run(conn):
 
 def test_a_provider_that_refuses_everything_is_a_wrong_setting_not_bad_emails(conn):
     """For example a model that rejects the temperature: every request is a 400. Nothing goes to review for it."""
-    provider = Moody(type("BadRequestError", (Exception,), {"status_code": 400})("unsupported parameter"), marker="quote")
+    provider = Moody(type("BadRequestError", (Exception,), {"status_code": 400})("unsupported parameter"), marker="<email>")
     emails = quotes(*"abcdefgh")
-    stats = pipeline.run(emails, provider, conn)
-    assert stats.stopped and "refused the first 5" in stats.stopped and stats.left_for_next_run == 5
-    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+    for _ in range(4):
+        stats = pipeline.run(emails, provider, conn)
+        assert stats.stopped and "test email of our own" in stats.stopped and stats.left_for_next_run == 5
+        assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+    assert "opsagent-probe" not in statuses(conn) and "Opening hours" in provider.calls[5]
     assert pipeline.run(emails, Moody(None, marker="never"), conn).new == 8
+    assert store.retry_runs(conn) == {}
+
+
+def test_five_always_refused_emails_at_the_head_of_the_inbox_do_not_block_it(conn):
+    provider = Moody(type("BadRequestError", (Exception,), {"status_code": 400})("content filter"))
+    poison = [f"poison-{n}" for n in range(pipeline.MAX_EMAILS_WITHOUT_REPLY + 1)]
+    emails = quotes(*poison, "a", "b", "c")
+    first = pipeline.run(emails, provider, conn)
+    assert first.stopped is None and first.left_for_next_run == 0
+    got = statuses(conn)
+    assert [got[n] for n in ("a", "b", "c")] == ["processed"] * 3
+    assert sorted(k for k, v in got.items() if v == "needs_review") == poison and "opsagent-probe" not in got
+    assert sum("Opening hours" in call for call in provider.calls) == 1        # one test email, then no more
+    second = pipeline.run(emails, provider, conn)
+    assert (second.new, second.model.calls) == (0, 0)
+
+
+def test_refusals_then_an_outage_at_the_probe_store_nothing_and_do_not_block_the_next_run(conn):
+    class RefusesThenDies(Moody):
+        def complete(self, system, user):
+            if "Opening hours" in user:
+                raise ConnectionError("down")
+            return super().complete(system, user)
+
+    poison = [f"poison-{n}" for n in range(pipeline.MAX_EMAILS_WITHOUT_REPLY)]
+    emails = quotes(*poison, "a", "b")
+    refuses = type("BadRequestError", (Exception,), {})("content filter")
+    first = pipeline.run(emails, RefusesThenDies(refuses), conn, sleep=lambda s: None)
+    assert first.stopped == "the provider stopped replying" and conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+    second = pipeline.run(emails, Moody(refuses), conn)          # the held emails are tried after the fresh ones
+    got = statuses(conn)
+    assert second.stopped is None and got["a"] == got["b"] == "processed"
+    assert sorted(k for k, v in got.items() if v == "needs_review") == poison
 
 
 def test_an_email_that_never_gets_a_reply_goes_to_review_after_three_runs(conn):

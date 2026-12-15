@@ -10,12 +10,16 @@ from opsagent import guard, money, store, textnorm
 from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MAX_EMAIL_CHARS, MIN_CONFIDENCE,
                              ORDER_ID_FORMAT, SPAM_SENDER_DOMAINS)
 from opsagent.modelcall import CallStats, ProviderAuthError, ProviderRejected, ProviderUnavailable, extract
+from opsagent.schemas import Email, Extraction
 
 #: a run stops when this many emails in a row get no reply from the provider: it is down, not the emails
 MAX_EMAILS_WITHOUT_REPLY = 5
 #: an email that got no reply in this many runs goes to review, so one email cannot be retried for ever
 MAX_RUNS_WITHOUT_REPLY = 3
-from opsagent.schemas import Email, Extraction
+#: a harmless email of our own. When the first emails of a run are all refused, this one is sent to tell a setting
+#: the provider rejects (it is refused too) from emails the provider will not read (it is accepted)
+PROBE = Email.model_validate({"id": "opsagent-probe", "from": "Probe <probe@larkfield.example>",
+                              "subject": "Opening hours", "body": "Hello, what are your opening hours on Friday?"})
 
 
 @dataclass
@@ -214,8 +218,9 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
     failed before are tried after the fresh ones, so they cannot keep the rest of the inbox waiting.
 
     The run stops early, and stats.stopped says why, on a rejected API key or model id, after
-    MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails in a row are
-    refused before the provider has accepted a single one (a setting the provider rejects, not the emails).
+    MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails are refused
+    before the provider has accepted a single one and it then refuses the harmless PROBE email too: that is a
+    setting the provider rejects, not the emails. If it accepts the probe, the refused emails go to review.
     """
     stats = RunStats()
     failed_before = store.retry_runs(conn)
@@ -255,10 +260,25 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
                 store_record(record, None)
                 continue
             refused.append(record)
-            if len(refused) >= MAX_EMAILS_WITHOUT_REPLY:
-                stats.stopped = (f"the provider refused the first {len(refused)} emails it was sent; "
-                                 "check the model id and its settings")
+            if len(refused) < MAX_EMAILS_WITHOUT_REPLY:
+                continue
+            # so many refusals and nothing accepted yet: is it these emails, or every request? Ask with our own.
+            try:
+                extract(PROBE, provider, stats.model, **({"sleep": sleep} if sleep is not None else {}))
+            except ProviderAuthError as exc:
+                stats.stopped = str(exc)
                 break
+            except ProviderRejected:
+                stats.stopped = (f"the provider refused the first {len(refused)} emails it was sent and a test "
+                                 "email of our own; check the model id and its settings")
+                break
+            except ProviderUnavailable:
+                stats.stopped = "the provider stopped replying"
+                break
+            accepted += 1               # the provider reads a harmless email: the refusals are about the emails
+            for held in refused:
+                store_record(held, None)
+            refused = []
             continue
         except ProviderUnavailable:
             no_reply.append(email)
@@ -283,6 +303,8 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
             store_record(held, None)
     else:
         stats.left_for_next_run += len(refused)
+        for held in refused:            # remembered, not counted: the next run tries them after the fresh emails
+            store.note_no_reply(conn, held["message_hash"], False)
     # A run that ended as an outage with no reply at all is not held against an email, unless the email already
     # failed in a run where the provider was up: then it has a record of its own, and the cap must be reachable
     # when such emails are the only ones left.

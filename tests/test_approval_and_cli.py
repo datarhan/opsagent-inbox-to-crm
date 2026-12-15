@@ -192,8 +192,8 @@ def test_a_queue_from_before_the_keyed_hash_is_decided_only_after_a_person_signs
     shown = store.pending(conn)[0]["shown_hash"]
     with pytest.raises(store.ApprovalError, match="changed after it was queued"):
         store.decide(conn, 1, "approve", "Dana", expect=shown)
-    signed = store.resign(conn, 1, "Dana", expect=shown)
-    assert store.decide(conn, 1, "approve", "Dana", expect=signed) == "executed"
+    store.resign(conn, 1, "Dana", expect=store.unverified(conn)[1])
+    assert store.decide(conn, 1, "approve", "Dana", expect=store.pending(conn)[0]["shown_hash"]) == "executed"
 
 
 def test_report_counts_over_limit_actions_executed_without_approval(tmp_path, capsys):

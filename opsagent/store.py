@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS approval_queue (
     decided_at   TEXT,
     created_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,              -- database_id: made once; every approval hash is made for this database
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS provider_retries (
     message_hash TEXT PRIMARY KEY,       -- an email the provider gave no reply for; it has no row in records yet
     runs         INTEGER NOT NULL,       -- runs that count towards the cap (see pipeline.run)
@@ -170,15 +174,25 @@ def _key(conn: sqlite3.Connection) -> bytes:
     return key
 
 
-def approval_hash(key: bytes, action_type: str, payload: dict, message_hash: str, amount, currency, reason: str,
-                  sender: str, subject: str, body: str | None) -> str:
+def database_id(conn: sqlite3.Connection) -> str:
+    """A random id made when the database is created. It goes into every approval hash, so a signature made for
+    one database (a session of the demo page, say) says nothing in another one under the same key."""
+    row = conn.execute("SELECT value FROM meta WHERE key = 'database_id'").fetchone()
+    if row is None:
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('database_id', ?)", (secrets.token_hex(16),))
+        row = conn.execute("SELECT value FROM meta WHERE key = 'database_id'").fetchone()
+    return row[0]
+
+
+def approval_hash(key: bytes, database: str, action_type: str, payload: dict, message_hash: str, amount, currency,
+                  reason: str, sender: str, subject: str, body: str | None, purpose: str = "approve") -> str:
     """One keyed hash (HMAC-SHA256) over everything an approver is shown for a queued action.
 
     The decision counts for exactly this: a row whose action type, payload, amount, currency or reason, or whose
     email's sender, subject or text, no longer gives this hash is refused. It is keyed, so that it cannot be
     made again by someone who changed the row.
     """
-    shown = [action_type, payload, message_hash, amount, currency, reason, sender, subject, body]
+    shown = [purpose, database, action_type, payload, message_hash, amount, currency, reason, sender, subject, body]
     raw = json.dumps(shown, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass")
     return hmac.new(key, raw, hashlib.sha256).hexdigest()
 
@@ -209,7 +223,7 @@ def _rebuild_first_queue(conn: sqlite3.Connection) -> None:
     """The first two commits of this repository had a queue with no message, action type, amount or currency.
     CREATE TABLE IF NOT EXISTS keeps such a table as it is, so it is rebuilt here with every row carried over."""
     conn.execute("ALTER TABLE approval_queue RENAME TO approval_queue_first")
-    conn.execute(SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS approval_queue"):SCHEMA.index("CREATE TABLE IF NOT EXISTS provider_retries")])
+    conn.execute(SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS approval_queue"):SCHEMA.index("CREATE TABLE IF NOT EXISTS meta")])
     for row in conn.execute("SELECT o.*, a.message_hash, a.action_type, a.payload_json FROM approval_queue_first o"
                             " JOIN actions a ON a.id = o.action_id ORDER BY o.id").fetchall():
         payload = json.loads(row["payload_json"])
@@ -376,7 +390,7 @@ def _write_action(conn: sqlite3.Connection, record: dict, action: dict, sender_l
             "INSERT INTO approval_queue (action_id, message_hash, action_type, amount, currency, reason,"
             " payload_hash, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (cur.lastrowid, record["message_hash"], action["type"], amount, currency, reason,
-             approval_hash(_key(conn), action["type"], action["payload"], record["message_hash"], amount, currency,
+             approval_hash(_key(conn), database_id(conn), action["type"], action["payload"], record["message_hash"], amount, currency,
                            reason, record["sender"], record["subject"], record["body"]),
              "pending", now()),
         )
@@ -527,26 +541,36 @@ _QUEUED = ("SELECT q.id, q.status, q.payload_hash, q.reason, q.action_id, q.amou
            " JOIN actions a ON a.id = q.action_id JOIN records r ON r.message_hash = a.message_hash")
 
 
+def _content(conn: sqlite3.Connection, row: sqlite3.Row) -> tuple:
+    return (_key(conn), database_id(conn), row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
+            row["amount"], row["currency"], row["reason"], row["sender"], row["subject"], row["body"])
+
+
 def _verifies(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-    current = approval_hash(_key(conn), row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
-                            row["amount"], row["currency"], row["reason"], row["sender"], row["subject"], row["body"])
-    return (hmac.compare_digest(current, row["payload_hash"]) and row["queued_type"] == row["action_type"]
-            and row["queued_message"] == row["message_hash"])
+    return (hmac.compare_digest(approval_hash(*_content(conn, row)), str(row["payload_hash"]))
+            and row["queued_type"] == row["action_type"] and row["queued_message"] == row["message_hash"])
 
 
-def unverified(conn: sqlite3.Connection) -> set[int]:
-    """Ids of pending queue rows that would be refused: queued by a version before the key, queued with another
-    key, or changed since."""
-    return {row["id"] for row in conn.execute(_QUEUED + " WHERE q.status = 'pending'").fetchall()
-            if not _verifies(conn, row)}
+def _as_it_is(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """A digest of a row's content as it is now, for signing it again. Made from the content and the key, never
+    from the stored hash, which whoever changed the row may have written. It is not an approval hash."""
+    return approval_hash(*_content(conn, row), purpose=f"sign again {row['queued_type']} {row['queued_message']}")
 
 
-def resign(conn: sqlite3.Connection, queue_id: int, by: str, expect: str) -> str:
+def unverified(conn: sqlite3.Connection) -> dict[int, str]:
+    """Pending queue rows that would be refused (queued by a version before the key, with another key, for
+    another database, or changed since): id -> the digest of the row as it is now, to pass to resign."""
+    return {row["id"]: _as_it_is(conn, row)
+            for row in conn.execute(_QUEUED + " WHERE q.status = 'pending'").fetchall() if not _verifies(conn, row)}
+
+
+def resign(conn: sqlite3.Connection, queue_id: int, by: str, expect: str) -> None:
     """A person has read a pending row that does not verify, as it is now, and signs it with the key.
 
     This is the only way such a row becomes approvable, and only a person at the command line starts it. expect
-    is the hash the list showed for the row. The reason records who signed; the approval is a separate step.
-    Returns the new hash.
+    is the digest the list showed for the row: it is made from the row's content, and it is made again here,
+    under the write lock, so what is signed is what was read. The reason records who signed. Nothing is
+    returned: the approval is a separate step that starts with a fresh listing.
     """
     if not by.strip():
         raise ApprovalError("signing a row again needs the name of the person who read it")
@@ -560,20 +584,20 @@ def resign(conn: sqlite3.Connection, queue_id: int, by: str, expect: str) -> str
         if _verifies(conn, row):
             raise ApprovalError(f"queued action {queue_id} verifies as it is; nothing to sign again")
         expect = (expect or "").strip().lower().lstrip("#")
-        if len(expect) < SHORT_HASH or not row["payload_hash"].startswith(expect):
-            raise ApprovalError(f"queued action {queue_id} does not have the hash you were shown; list the queue again")
+        if len(expect) < SHORT_HASH or not _as_it_is(conn, row).startswith(expect):
+            raise ApprovalError(f"queued action {queue_id} is not, or no longer, what you were shown; "
+                                "list the queue again")
         payload = json.loads(row["payload_json"])
         amount, currency = payload.get("amount"), payload.get("currency")
         amount = None if amount is None else str(amount)
         reason = (f"{row['reason']}; signed again by {by.strip()} on {now()[:10]}: it did not verify "
                   "(queued by an earlier version or with another key, or changed since)")
-        signed = approval_hash(_key(conn), row["action_type"], payload, row["message_hash"], amount, currency, reason,
-                               row["sender"], row["subject"], row["body"])
+        signed = approval_hash(_key(conn), database_id(conn), row["action_type"], payload, row["message_hash"], amount,
+                               currency, reason, row["sender"], row["subject"], row["body"])
         conn.execute("UPDATE approval_queue SET payload_hash = ?, reason = ?, amount = ?, currency = ?, action_type = ?,"
                      " message_hash = ? WHERE id = ?",
                      (signed, reason, amount, currency, row["action_type"], row["message_hash"], queue_id))
         conn.execute("COMMIT")
-        return signed
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -602,9 +626,7 @@ def decide(conn: sqlite3.Connection, queue_id: int, decision: str, by: str, expe
             raise ApprovalError(f"no queued action with id {queue_id}")
         if row["status"] != "pending" or row["action_status"] != "pending_approval":
             raise ApprovalError(f"queued action {queue_id} was already decided ({row['status']})")
-        current = approval_hash(_key(conn), row["action_type"], json.loads(row["payload_json"]), row["message_hash"],
-                                row["amount"], row["currency"], row["reason"], row["sender"], row["subject"],
-                                row["body"])
+        current = approval_hash(*_content(conn, row))
         if not _verifies(conn, row):
             raise ApprovalError(f"queued action {queue_id} changed after it was queued, or the approval key is not "
                                 "the one it was queued with; not executed")

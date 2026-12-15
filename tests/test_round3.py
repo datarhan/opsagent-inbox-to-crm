@@ -8,6 +8,8 @@ import threading
 import time
 from decimal import Decimal
 
+from pathlib import Path
+
 import pytest
 from conftest import DATA, ROOT, FixedProvider, make_email
 
@@ -283,16 +285,18 @@ def test_a_database_from_the_first_two_commits_is_migrated(tmp_path, scripted):
     queue = conn.execute("SELECT message_hash, action_type, amount, currency FROM approval_queue ORDER BY id").fetchone()
     assert tuple(queue) == ("h-wait", "issue_refund", "820.00", "USD")
     # rows queued before approvals were keyed are not trusted, changed or not: a person signs each one again
-    assert store.unverified(conn) == {rows[0]["id"], rows[1]["id"]}
+    digests = store.unverified(conn)
+    assert set(digests) == {rows[0]["id"], rows[1]["id"]}
     for row in rows:
         with pytest.raises(store.ApprovalError, match="changed after it was queued"):
             store.decide(conn, row["id"], "approve", "Dana", expect=row["shown_hash"])
-    with pytest.raises(store.ApprovalError, match="hash"):
-        store.resign(conn, rows[0]["id"], "Dana", expect="0" * 12)
-    store.resign(conn, rows[0]["id"], "Dana", expect=rows[0]["shown_hash"])
+    with pytest.raises(store.ApprovalError, match="list the queue again"):   # the stored hash is not what is asked
+        store.resign(conn, rows[0]["id"], "Dana", expect=rows[0]["shown_hash"])
+    assert store.resign(conn, rows[0]["id"], "Dana", expect=digests[rows[0]["id"]]) is None
     again = store.pending(conn)[0]
     assert again["shown_hash"] != rows[0]["shown_hash"] and "signed again by Dana" in again["reason"]
-    assert store.unverified(conn) == {rows[1]["id"]}
+    assert again["shown_hash"][:12] != digests[rows[0]["id"]][:12]          # the digest signed for is not an approval
+    assert set(store.unverified(conn)) == {rows[1]["id"]}
     with pytest.raises(store.ApprovalError, match="verifies"):                          # nothing to sign again
         store.resign(conn, again["id"], "Dana", expect=again["shown_hash"])
     assert store.decide(conn, again["id"], "approve", "Dana", expect=again["shown_hash"]) == "executed"
@@ -331,10 +335,48 @@ def test_lowering_the_schema_version_does_not_get_a_changed_row_signed(tmp_path,
     raw.close()
     conn = store.connect(db)
     row = store.pending(conn)[0]
-    assert row["shown_hash"] == store.payload_hash(payload) and store.unverified(conn) == {row["id"]}
+    assert row["shown_hash"] == store.payload_hash(payload) and set(store.unverified(conn)) == {row["id"]}
     with pytest.raises(store.ApprovalError, match="not executed"):
         store.decide(conn, row["id"], "approve", "Dana", expect=row["shown_hash"])
     assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+
+
+def test_signing_again_counts_for_the_row_as_it_was_listed_not_as_it_is_when_the_command_runs(tmp_path):
+    """Someone changes the row between the listing and the command, and leaves the stored hash alone."""
+    db = tmp_path / "first.db"
+    first_commit_database(db)
+    conn = store.connect(db)
+    listed = store.unverified(conn)[1]
+    conn.execute("UPDATE actions SET payload_json = json_set(payload_json, '$.amount', '99999.00') WHERE id = 2")
+    with pytest.raises(store.ApprovalError, match="list the queue again"):
+        store.resign(conn, 1, "Dana", expect=listed)
+    assert set(store.unverified(conn)) == {1, 2}
+    for column, table in (("subject", "records"), ("body", "records"), ("reason", "approval_queue")):
+        before = store.unverified(conn)[1]
+        conn.execute(f"UPDATE {table} SET {column} = 'changed'")
+        assert store.unverified(conn)[1] != before
+
+
+def test_a_signature_does_not_carry_over_to_another_database(tmp_path, scripted):
+    """Two databases under one key: every row is signed for its own database."""
+    email = make_email("Hello,\n\nOrder ORD-12345 arrived damaged. Please refund $820.00.\n\nSam")
+    hashes = []
+    for name in ("a.db", "b.db"):
+        conn = store.connect(tmp_path / name)
+        pipeline.run([email], scripted, conn)
+        hashes.append(store.pending(conn)[0]["shown_hash"])
+        conn.close()
+    assert hashes[0] != hashes[1]
+    raw = sqlite3.connect(tmp_path / "b.db")
+    raw.execute("UPDATE approval_queue SET payload_hash = ?", (hashes[0],))          # a signature made for a.db
+    raw.commit()
+    raw.close()
+    conn = store.connect(tmp_path / "b.db")
+    assert set(store.unverified(conn)) == {1}
+    with pytest.raises(store.ApprovalError, match="not executed"):
+        store.decide(conn, 1, "approve", "Dana", expect=hashes[0])
+    again = store.connect(tmp_path / "a.db")                        # the id is made once and kept
+    assert store.decide(again, 1, "approve", "Dana", expect=hashes[0]) == "executed"
 
 
 def test_cli_marks_a_row_that_does_not_verify_and_signs_it_again_only_when_told(tmp_path, capsys):
@@ -348,7 +390,7 @@ def test_cli_marks_a_row_that_does_not_verify_and_signs_it_again_only_when_told(
     capsys.readouterr()
     assert main(["approve", "--db", str(db), "--resign", "1", "--by", "Dana"]) == 2            # needs the hash
     assert main(["approve", "--db", str(db), "--resign", "1", "--by", "Dana", "--expect", shown]) == 0
-    capsys.readouterr()
+    assert "hash" not in capsys.readouterr().out                    # the next step is a fresh listing
     assert main(["approve", "--db", str(db), "--list"]) == 0
     listing = capsys.readouterr().out
     assert listing.count("NOT VERIFIED") == 1 and "signed again by Dana" in listing
@@ -380,10 +422,14 @@ def test_a_key_file_someone_else_could_have_written_or_read_is_refused(tmp_path,
         store.load_key()
 
 
-def test_the_page_keeps_its_key_in_the_default_folder_not_in_the_shared_temporary_one():
+def test_the_page_has_a_key_of_its_own_in_a_private_folder_not_the_command_line_one(monkeypatch):
+    import os
     source = (ROOT / "app.py").read_text(encoding="utf-8")
-    assert "approval.key" not in source and "KEY_ENV" not in source
-    assert store.key_path().parent.name == ".opsagent" or "OPSAGENT_APPROVAL_KEY_FILE" in __import__("os").environ
+    line = next(ln for ln in source.splitlines() if "store.KEY_ENV" in ln)
+    assert line == 'os.environ.setdefault(store.KEY_ENV, str(Path.home() / ".opsagent-page" / "approval.key"))'
+    assert "SESSIONS /" not in line and "tempfile" not in line
+    monkeypatch.delenv("OPSAGENT_APPROVAL_KEY_FILE")
+    assert store.key_path() == Path.home() / ".opsagent" / "approval.key"          # the command line's
 
 
 # --- M8: bad input lines -------------------------------------------------------------------------------------

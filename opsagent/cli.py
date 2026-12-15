@@ -201,11 +201,11 @@ def _main(args) -> int:
                       "under the row", file=sys.stderr)
                 return 2
             try:
-                signed = store.resign(conn, args.resign, args.by, args.expect)
+                store.resign(conn, args.resign, args.by, args.expect)
             except store.ApprovalError as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
-            print(f"queued action {args.resign}: signed again, hash {signed[:store.SHORT_HASH]}; not yet decided")
+            print(f"queued action {args.resign}: signed again, not yet decided. List the queue again to decide it")
             return 0
         if args.id is None:
             rows, bad = store.pending(conn), store.unverified(conn)
@@ -218,7 +218,8 @@ def _main(args) -> int:
                          "cannot be decided as it is. Read it; `approve --resign ID` signs it as it is now\n"
                          if r["id"] in bad else "") +
                       f"{_shown_text(r['body'])}\n"
-                      f"     {_shown(r['payload_json'])}\n     hash {r['shown_hash'][:store.SHORT_HASH]}")
+                      f"     {_shown(r['payload_json'])}\n"
+                      f"     hash {(bad.get(r['id']) or r['shown_hash'])[:store.SHORT_HASH]}")
                 if r["same_as"]:
                     print(f"     same invoice or order as: {_shown(r['same_as'])}")
             return 0

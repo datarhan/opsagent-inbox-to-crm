@@ -11,6 +11,7 @@ no third party.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -35,6 +36,10 @@ SESSION_HOURS = 6
 MAX_SESSIONS = 200
 #: emails one session may paste; with the 200 of the sample inbox that bounds the size of a session database
 MAX_PASTED = 100
+
+# The page signs its queue rows with a key of its own, in a folder of its own (made 0700 on first use), never
+# with the command line's key: what a visitor can get signed here must mean nothing for an operator's database.
+os.environ.setdefault(store.KEY_ENV, str(Path.home() / ".opsagent-page" / "approval.key"))
 
 
 def remove_old_sessions(root: Path = SESSIONS, hours: float = SESSION_HOURS, keep: int = MAX_SESSIONS) -> int:

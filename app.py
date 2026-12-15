@@ -1,37 +1,68 @@
 """Streamlit demo page: run the agent on the sample emails and work the approval queue.
 
 Runs the scripted offline provider only, so it needs no API key and costs nothing to host.
-Each visitor gets a private database that is thrown away when the session ends.
+Each visitor gets a private temporary database, not shared with other visitors. It is a file in the server's
+temporary folder: removed when a later visitor arrives more than SESSION_HOURS after its last use, or when the
+app restarts on a fresh container. A pasted email is processed on the server that runs this page and is sent to
+no third party.
 
     streamlit run app.py
 """
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import streamlit as st
 
 from opsagent import evaluate as ev
 from opsagent import pipeline, store
+from opsagent.config import MAX_EMAIL_CHARS
 from opsagent.providers.scripted import ScriptedProvider
 from opsagent.schemas import Email, load_emails
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data" / "emails.jsonl"
 
+#: every session database lives in its own folder under this one
+SESSIONS = Path(tempfile.gettempdir()) / "opsagent-sessions"
+#: a session folder not used for this long is removed when the next session starts
+SESSION_HOURS = 6
+
+
+def remove_old_sessions(root: Path = SESSIONS, hours: float = SESSION_HOURS) -> int:
+    """Delete session folders whose database was last used more than `hours` ago. Returns how many."""
+    removed, cutoff = 0, time.time() - hours * 3600
+    for folder in root.glob("session-*"):
+        try:
+            newest = max((f.stat().st_mtime for f in folder.iterdir()), default=folder.stat().st_mtime)
+            if newest < cutoff:
+                shutil.rmtree(folder)
+                removed += 1
+        except OSError:
+            continue    # another session removed it first, or it is in use
+    return removed
+
+
 st.set_page_config(page_title="OpsAgent demo", layout="wide")
 
 if "db_path" not in st.session_state:
-    st.session_state.db_path = str(Path(tempfile.mkdtemp(prefix="opsagent-")) / "session.db")
+    SESSIONS.mkdir(parents=True, exist_ok=True)
+    remove_old_sessions()
+    st.session_state.db_path = str(Path(tempfile.mkdtemp(prefix="session-", dir=SESSIONS)) / "session.db")
     st.session_state.custom_n = 0
 conn = store.connect(st.session_state.db_path)
+Path(st.session_state.db_path).touch()   # in use: keeps this session out of remove_old_sessions
 
 st.title("OpsAgent: inbox-to-CRM agent")
 st.caption(
     "Demo on 200 synthetic emails for a made-up tools distributor. The model here is a scripted, rule-based "
-    "stand-in, not an LLM, so the page runs offline. Your session has its own database; nothing is sent anywhere."
+    "stand-in, not an LLM, so the page calls no outside service. Your session has its own temporary database, not "
+    f"shared with other visitors and removed after {SESSION_HOURS} hours without use or when the app restarts. An "
+    "email you paste is processed on the server that runs this page and is sent to no third party."
 )
 
 summary = store.summary(conn)
@@ -58,10 +89,11 @@ with run_tab:
 
     st.subheader("Try your own email")
     with st.form("custom"):
-        sender = st.text_input("From", "Sam Roe <sam@buyer.example>")
-        subject = st.text_input("Subject", "Refund request for ORD-12345")
+        sender = st.text_input("From", "Sam Roe <sam@buyer.example>", max_chars=200)
+        subject = st.text_input("Subject", "Refund request for ORD-12345", max_chars=300)
         body = st.text_area("Body", "Hello,\n\nMy order ORD-12345 arrived damaged. I would like a refund of $820.00.\n\n"
-                                    "Thanks,\nSam Roe\nBuyer Ltd", height=160)
+                                    "Thanks,\nSam Roe\nBuyer Ltd", height=160,
+                            max_chars=MAX_EMAIL_CHARS - 500)
         submitted = st.form_submit_button("Process this email")
     if submitted:
         st.session_state.custom_n += 1
@@ -85,24 +117,34 @@ with run_tab:
 with queue_tab:
     rows = store.pending(conn)
     st.subheader(f"{len(rows)} action(s) waiting for a person")
-    st.caption("Payments and refunds stop here when they are over 500.00, come from a vendor not on the approved "
-               "list, state no amount or one that cannot be read with certainty, state several different amounts, "
-               "or repeat an invoice or order that already has an action. Nothing in this list has been executed.")
+    st.caption("Payments and refunds stop here when they are over 500.00; come from a vendor not on the approved "
+               "list, or from a sender domain that is not the one on file for the vendor; announce changed bank "
+               "details; have an invoice number or order id that is not in the expected form; state no amount, a "
+               "zero amount, no currency, or an amount that cannot be read with certainty (this includes any email "
+               "with HTML markup); state several different amounts; name no order for a refund; or repeat an "
+               "invoice or order that already has an action. Nothing in this list has been executed.")
+    if "queue_notice" in st.session_state:
+        st.warning(st.session_state.pop("queue_notice"))
     name = st.text_input("Your name (stored with each decision)", "Demo visitor", key="approver")
     for row in rows[:25]:
         with st.container(border=True):
             left, right = st.columns([4, 1])
-            left.markdown(f"**{row['action_type']}** · {row['reason']}")
-            left.caption(f"From {row['sender']} · {row['subject']}")
+            # the reason, the sender and the subject carry text from the email: shown as plain text, never as
+            # markdown, so a link or a remote image in them is not rendered
+            left.markdown(f"**{row['action_type']}**")
+            left.text(row["reason"])
+            left.text(f"From {row['sender']} · {row['subject']}")
             if row["same_as"]:
-                left.caption(f"Same invoice or order as: {row['same_as']}")
+                left.text(f"Same invoice or order as: {row['same_as']}")
             left.code(json.dumps(json.loads(row["payload_json"]), indent=2), language="json")
-            if right.button("Approve", key=f"approve_{row['id']}"):
-                store.decide(conn, row["id"], "approve", name or "Demo visitor")
-                st.rerun()
-            if right.button("Reject", key=f"reject_{row['id']}"):
-                store.decide(conn, row["id"], "reject", name or "Demo visitor")
-                st.rerun()
+            for label, decision in (("Approve", "approve"), ("Reject", "reject")):
+                if right.button(label, key=f"{decision}_{row['id']}"):
+                    try:
+                        # the hash ties the click to the row as it is shown here
+                        store.decide(conn, row["id"], decision, name or "Demo visitor", expect=row["shown_hash"])
+                    except store.ApprovalError as exc:
+                        st.session_state.queue_notice = f"Not decided: {exc}"
+                    st.rerun()
     if len(rows) > 25:
         st.caption(f"Showing the first 25 of {len(rows)}.")
     decided = conn.execute(

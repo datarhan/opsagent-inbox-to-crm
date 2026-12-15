@@ -40,12 +40,15 @@ _CUES: dict[str, tuple[tuple[str, float], ...]] = {
     ),
 }
 
-_LABELLED_INVOICE = re.compile(r"(?:amount\s+due|total\s+due|total|balance(?:\s+due)?|payable)\s*(?:is|of|:)?\s*", re.I)
+_LABELLED_INVOICE = re.compile(r"(?:amount\s+due|total\s+due|total|balance(?:\s+due)?|payable)\s*(?:(?:is|of|:)\s*)?", re.I)
 _LABELLED_REFUND = re.compile(r"(?:refund\s+(?:of|for)|refund\s+the|charged(?:\s+me)?|paid)\s*(?:the\s+)?(?:full\s+)?", re.I)
 _INVOICE_NO = re.compile(rf"\b{INVOICE_NUMBER_FORMAT}\b")
 _ORDER_ID = re.compile(rf"\b{ORDER_ID_FORMAT}\b")
+#: one separator class between the label, the optional "on", "by" or "is" and the date. Three optional \s* groups in
+#: a row here once took time cubic in a run of spaces: one pasted email froze the demo page.
 _DUE = re.compile(
-    r"(?i:due(?:\s+date)?|payable|pay)\s*(?i:on|by|is)?\s*:?\s*(\d{4}-\d{2}-\d{2}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\s+\d{4})"
+    r"(?i:due(?:\s+date)?|payable|pay)[\s:]*(?:(?i:on|by|is)[\s:]+)?"
+    r"(\d{4}-\d{2}-\d{2}|[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Z][a-z]+\s+\d{4})"
 )
 _SIGNOFF = re.compile(r"^(regards|kind regards|best regards|best|thanks|thank you|cheers|sincerely|many thanks),?\s*$", re.I)
 

@@ -221,7 +221,7 @@ def test_an_amount_that_goes_on_is_recognised_but_not_read(text):
     assert found and all(m.value is None for m in found), found
 
 
-@pytest.mark.parametrize("text,value", [("$450.00/unit x 100 units", "450.00"), ("$20.00.\n\n3 items", "20.00"),
+@pytest.mark.parametrize("text,value", [("$20.00.\n\n3 items", "20.00"),
                                         ("$20.00 (3 items)", "20.00"), ("$20.00, thanks", "20.00"),
                                         ("$20.00 minimum", "20.00"), ("$20.00 by 3 March", "20.00")])
 def test_ordinary_text_after_an_amount_does_not_hide_it(text, value):
@@ -264,3 +264,83 @@ def test_reading_amounts_takes_time_in_step_with_the_length(body):
     started = time.perf_counter()
     money.mentions(body)
     assert time.perf_counter() - started < 1.0
+
+
+#: a second currency next to the amount. "$" is also the peso and the Canadian, Australian and Hong Kong dollar sign
+TWO_MARKERS = ["$480.00 CAD", "CAD $480.00", "$480.00 MXN", "HKD $480.00", "$480.00 Canadian dollars", "€480.00 USD",
+               "$480.00 (CAD)", "$480.00 in AUD", "$480.00 pesos", "Canadian $480.00", "$480.00 cad", "MX $480.00",
+               "$480.00 ARS", "$480.00 Australian", "USD 480.00 CAD", "$480.00 NZD.", "(CAD) $480.00", "$480.00 €",
+               "$480.00 Hong Kong dollars", "£480.00 EUR", "AUD\u00a0$480.00", "$480.00\u00a0MXN", "$480.00 yen"]
+
+
+@pytest.mark.parametrize("text", TWO_MARKERS)
+def test_an_amount_with_a_second_currency_next_to_it_is_not_read(text):
+    found = money.mentions(f"Amount due: {text} Thanks")
+    assert found and all(m.value is None for m in found), found
+
+
+@pytest.mark.parametrize("text,currency", [("$480.00 USD", "USD"), ("USD $480.00", "USD"), ("US $480.00", "USD"),
+                                           ("$480.00 US dollars", "USD"), ("€480.00 EUR", "EUR"), ("£480.00 GBP", "GBP"),
+                                           ("$480.00 all in", "USD"), ("$480.00 try again", "USD"),
+                                           ("$480.00 for the pen", "USD"), ("the $480.00 fee", "USD"),
+                                           ("all $480.00 of it", "USD"), ("$480.00 Ron will call", "USD")])
+def test_the_same_currency_twice_and_ordinary_words_do_not_hide_an_amount(text, currency):
+    assert [(m.value, m.currency) for m in money.mentions(f"Amount due: {text}")] == [(Decimal("480.00"), currency)]
+
+
+@pytest.mark.parametrize("shown", ["$480.00 MXN", "CAD $480.00", "$480.00 Canadian dollars"])
+def test_a_dollar_amount_in_another_currency_is_never_paid_or_refunded_as_usd(conn, scripted, shown):
+    """480 MXN is about 25 USD. From an approved vendor's own domain, and as a refund: waits for a person."""
+    pipeline.run([invoice(shown, "inv"), refund(shown, "ref")], scripted, conn)
+    rows = [tuple(r) for r in conn.execute("SELECT action_type, status FROM actions ORDER BY id")]
+    assert rows == [("schedule_payment", "pending_approval"), ("issue_refund", "pending_approval")]
+    assert "USD" not in "".join(r[0] for r in conn.execute("SELECT payload_json FROM actions"))
+
+
+@pytest.mark.parametrize("text,value", [("$480.00\n30 days net", "480.00"), ("$480.00\n12 Mill Road", "480.00"),
+                                        ("$480.00\r\n30 days net", "480.00"), ("USD 1,250.00\n2 pallets", "1250.00"),
+                                        ("$480.00\n\n100 units were shipped", "480.00")])
+def test_an_amount_at_the_end_of_a_line_is_read_when_the_next_line_starts_with_a_digit(text, value):
+    assert [m.value for m in money.mentions(f"Amount due: {text}")] == [Decimal(value)]
+
+
+@pytest.mark.parametrize("text", ["$4\n800.00", "$4\n800", "$1,250\n000.00", "$4\r\n800.00", "$4 \n 800", "$4\t800.00",
+                                  "$4\u2028800.00", "$4\x0b800.00"])
+def test_a_number_wrapped_onto_the_next_line_is_still_not_cut_down(text):
+    found = money.mentions(f"Amount due: {text}")
+    assert found and found[0].value is None, found
+
+
+def test_the_most_common_invoice_layout_is_paid(conn, scripted):
+    email = make_email("Invoice INV-48213\nAmount due: $480.00\n30 days net\n\nRegards,\nPat Hollin\nAldergate Steel",
+                       subject="Invoice INV-48213", sender="Pat Hollin <accounts@aldergatesteel.example>")
+    pipeline.run([email], scripted, conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "executed"
+
+
+#: a credit, a unit price or a range is not the amount to pay
+NOT_A_TOTAL = ["$480.00 CR", "$480.00 DR", "$480.00 Cr.", "$480.00 credit", "$480.00 each", "$480.00 per unit",
+               "$48.00/unit", "$48.00 / pc", "10 x $48.00", "10 × $48.00", "$48.00 x 10", "$100.00 to 400.00",
+               "$100.00 - $400.00", "$100.00–400.00", "$100.00 to $400.00", "$480.00 ea"]
+
+
+@pytest.mark.parametrize("text", NOT_A_TOTAL)
+def test_a_credit_a_unit_price_or_a_range_is_recognised_but_not_read(text):
+    found = money.mentions(f"Amount due: {text}")
+    assert found and found[0].value is None, found
+
+
+@pytest.mark.parametrize("text", ["$480.00 to the card on file", "$480.00 - thank you", "$480.00 extra", "$480.00 today",
+                                  "$480.00 Dr Smith will call", "$480.00 to account 12"])
+def test_words_that_only_look_like_a_range_or_a_credit_do_not_hide_an_amount(text):
+    assert [m.value for m in money.mentions(f"Amount due: {text}")] == [Decimal("480.00")]
+
+
+@pytest.mark.parametrize("note", ["(all figures in thousands)", "Amounts in USD thousands.", "Figures in $000s.",
+                                  "All amounts in millions.", "(in '000)", "Amounts are in thousands of dollars."])
+def test_figures_stated_in_thousands_hold_the_payment(conn, scripted, note):
+    email = make_email(f"Hello,\n\nInvoice INV-48213. Amount due: $480.00 {note}\n\nRegards,\nPat Hollin\n"
+                       "Aldergate Steel", subject="Invoice INV-48213", sender="Pat <accounts@aldergatesteel.example>")
+    pipeline.run([email], scripted, conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+    assert "thousands or millions" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]

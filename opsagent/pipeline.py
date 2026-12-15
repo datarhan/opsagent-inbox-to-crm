@@ -77,15 +77,49 @@ _BANK_THING = (r"(?:(?:bank(?:ing)?|account|payment|remittance|wire|transfer|ben
                r"(?:details|account|information|info|number|instructions|coordinates)"
                r"|iban|swift(?:\s+code)?|bic|sort\s+code|routing\s+number|bank)")
 _BANK_CHANGE = re.compile(
-    rf"\b{_CHANGED}\s+{_BANK_THING}\b"
+    rf"\b{_CHANGED}\s+(?:our\s+|the\s+|its\s+)?{_BANK_THING}\b"
     rf"|\b{_BANK_THING}\s+(?:have|has|are|is|were|was)\s+(?:now\s+|recently\s+)?(?:been\s+)?{_CHANGED}\b"
-    r"|\b(?:changed|switched|moved)\s+(?:our\s+)?banks?\b", re.I)
+    r"|\b(?:changed|switched|moved)\s+(?:our\s+)?banks?\b|\bnow\s+bank(?:s|ing)?\s+with\b"
+    r"|\b(?:iban|account(?:\s+number)?|sort\s+code)\s+is\s+now\b"
+    r"|\b(?:old|previous|former)\s+(?:bank\s+)?(?:account|one)\s+(?:is|was|has\s+been)\s+(?:now\s+)?closed\b"
+    r"|\b(?:pay(?:ment)?|remit|send|transfer|wire)\b[^.]{0,40}\b(?:different|another|new|following)\s+(?:bank\s+)?account\b"
+    r"|\baccount\s+(?:details\s+)?below\b", re.I)
+#: bank coordinates written out. The demo keeps none on file for a vendor, so it cannot tell the usual account from
+#: a new one: an invoice that states any waits for a person.
+_BANK_COORDINATES = re.compile(
+    r"\b[A-Z]{2}[0-9]{2}(?:[ \u00a0]?[A-Z0-9]{4}){2,7}(?:[ \u00a0]?[A-Z0-9]{1,3})?\b"                 # an IBAN
+    r"|(?i:\biban\b|\bswift\b|\bbic\b\s*:|\bsort\s+code\b|\brouting\s+(?:number|no)\b|\baba\s+(?:number|no)\b"
+    r"|\b(?:account|acct|a/c)[\s.:#]*(?:(?:number|no|num)[\s.:#]*)?[0-9](?:[ \-]?[0-9]){5,})")
 
 
-def _announces_bank_change(text: str) -> bool:
+def _bank_hold(text: str) -> str | None:
     """Read on the text as a person sees it: invisible characters, markup and look-alike letters undone."""
-    return any(_BANK_CHANGE.search(" ".join(reading.split())) for reading in textnorm.for_matching(text))
+    for reading in textnorm.for_matching(text):
+        flat = " ".join(reading.split())
+        if _BANK_CHANGE.search(flat):
+            return "payment held: the email announces changed bank details"
+        if _BANK_COORDINATES.search(flat):
+            return ("payment held: the email states bank details, and the demo has none on file for the vendor to "
+                    "compare them with")
+    return None
 
+
+#: wordings of a document that asks for no money: a credit note, a receipt, a statement. A short list, like the
+#: bank check; the model has no say in it.
+_NOT_A_BILL = re.compile(
+    r"\bcredit\s+(?:note|memo|memorandum|advice|balance)\b|\bwe\s+owe\s+you\b|\bin\s+your\s+favou?r\b"
+    r"|\bpaid\s+in\s+full\b|\b(?:has|have|was|were)\s+(?:now\s+|already\s+)?(?:been\s+)?(?:paid|settled)\b"
+    r"|\balready\s+(?:been\s+)?(?:paid|settled)\b|\bpayment\s+(?:was\s+|has\s+been\s+)?received\b"
+    r"|\bamount\s+received\b|\breceived\s+(?:your\s+|the\s+)?payment\b|\bthank\s+you\s+for\s+(?:your\s+)?payment\b"
+    r"|\bno\s+(?:further\s+)?payment\s+(?:is\s+)?(?:needed|due|required|necessary)\b"
+    r"|\bnothing\s+(?:is\s+|further\s+is\s+)?(?:due|owed|to\s+pay)\b|\bdo\s+not\s+pay\b"
+    r"|\bnot\s+an?\s+(?:invoice|bill|request\s+for\s+payment)\b"
+    r"|\bpayment\s+receipt\b|\breceipt\s+(?:for|of)\s+(?:your\s+)?payment\b|\bthis\s+is\s+(?:a|your)\s+receipt\b"
+    r"|\bstatement\s+of\s+account\b|\baccount\s+statement\b|\bmonthly\s+statement\b", re.I)
+
+
+def _asks_for_no_money(text: str) -> bool:
+    return any(_NOT_A_BILL.search(" ".join(reading.split())) for reading in textnorm.for_matching(text))
 
 
 def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> str | None:
@@ -103,6 +137,8 @@ def _amount_hold(kind: str, ex: Extraction, threshold: Decimal, text: str) -> st
         return f"{kind} held: the email does not state the currency of the amount"
     if ex.amount > threshold:
         return f"{kind} of {ex.currency} {ex.amount:.2f} is over the {threshold:.2f} limit"
+    if money.in_thousands(textnorm.strip_markup(text)):
+        return f"{kind} held: the email says its figures are in thousands or millions"
     if textnorm.has_markup(text):
         # "<b>$</b>4,800.00" shows an amount the parser cannot see in the source, so no amount here is certain
         return f"{kind} held: the email has HTML markup, so its amounts cannot be read with certainty"
@@ -143,10 +179,11 @@ def route(ex: Extraction, threshold: Decimal = APPROVAL_THRESHOLD, sender_domain
             reason = f"payment held: vendor {ex.vendor} is not on the approved vendor list"
         elif sender_domain.lower() != KNOWN_VENDORS[ex.vendor]:
             reason = f"payment held: sender domain {sender_domain or '(none)'} is not the one on file for {ex.vendor}"
-        elif _announces_bank_change(text):
-            reason = "payment held: the email announces changed bank details"
+        elif _asks_for_no_money(text):
+            reason = "payment held: the email reads as a credit note, a receipt or a statement, not as a request to pay"
         else:
-            reason = (_id_hold("payment", "invoice number", ex.invoice_number, INVOICE_NUMBER_FORMAT)
+            reason = (_bank_hold(text)
+                      or _id_hold("payment", "invoice number", ex.invoice_number, INVOICE_NUMBER_FORMAT)
                       or _amount_hold("payment", ex, threshold, text))
         return {"type": "schedule_payment", "payload": fields, "hold_reason": reason}
     if ex.category == "support":

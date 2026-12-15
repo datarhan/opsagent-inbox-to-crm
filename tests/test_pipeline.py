@@ -586,3 +586,55 @@ def test_the_repair_prompt_names_the_field_that_failed(conn):
     repair = provider.prompts[-1]
     assert "confidence:" in repair and "amount:" in repair and "action:" in repair
     assert "1e2" not in repair.split("Your last reply was rejected")[1]
+
+
+def vendor_invoice(text: str, id: str = "t-1"):
+    return make_email(f"Hello,\n\n{text}\n\nRegards,\nPat Hollin\nAldergate Steel", subject="Invoice INV-48213",
+                      sender="Pat Hollin <accounts@aldergatesteel.example>", id=id)
+
+
+@pytest.mark.parametrize("text", [
+    "We have issued a credit note against invoice INV-48213. Balance: $480.00 (we owe you this, no payment needed).",
+    "Credit memo for invoice INV-48213. Amount: $480.00.",
+    "Thank you, invoice INV-48213 has been paid in full. Amount received: $480.00. No further payment is due.",
+    "Payment receipt for invoice INV-48213. Amount: $480.00.",
+    "Invoice INV-48213 was already paid. Amount: $480.00.",
+    "Invoice INV-48213: we received your payment of $480.00, thank you.",
+    "Invoice INV-48213, amount $480.00. This is not an invoice to pay; nothing is due.",
+    "Statement of account: invoice INV-48213, balance $480.00.",
+    "Invoice INV-48213. Your account has a credit balance of $480.00.",
+])
+def test_a_credit_note_a_receipt_or_a_statement_is_never_paid_unattended(conn, scripted, text):
+    pipeline.run([vendor_invoice(text)], scripted, conn)
+    row = conn.execute("SELECT a.status, q.reason FROM actions a JOIN approval_queue q ON q.action_id = a.id").fetchone()
+    assert row is not None and row["status"] == "pending_approval", text
+    assert row["reason"].startswith("payment held")
+
+
+def test_a_credit_note_is_held_whatever_the_model_says(conn):
+    provider = FixedProvider({"category": "invoice", "confidence": 0.95, "vendor": "Aldergate Steel",
+                              "invoice_number": "INV-48213", "currency": "USD", "amount": 480.00})
+    pipeline.run([vendor_invoice("Credit note for invoice INV-48213, value $480.00.")], provider, conn)
+    assert "credit note, a receipt or a statement" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]
+
+
+@pytest.mark.parametrize("text", ["Invoice INV-48213. Amount due: $480.00, payable on receipt.",
+                                  "Invoice INV-48213. Amount due: $480.00. Payment is due upon receipt of this invoice.",
+                                  "Invoice INV-48213. Amount due: $480.00. Thank you for your order, received on Monday.",
+                                  "Invoice INV-48213. Amount due: $480.00. Please pay by credit transfer."])
+def test_ordinary_invoice_wording_is_not_read_as_a_receipt_or_a_credit_note(conn, scripted, text):
+    pipeline.run([vendor_invoice(text)], scripted, conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "executed"
+
+
+@pytest.mark.parametrize("sentence", [
+    "We have updated our bank details; the IBAN is now DE89 3704 0044 0532 0130 00.",
+    "Please send payment to a different account from now on.",
+    "We now bank with Barclays.", "Kindly use the account below going forward, the old one is closed.",
+    "Pay to IBAN GB29 NWBK 6016 1331 9268 19.", "Sort code 60-16-13, account number 31926819.",
+    "Remit to account no. 31926819.", "Routing number 021000021.", "SWIFT: NWBKGB2L.",
+])
+def test_bank_details_or_a_change_of_them_in_an_invoice_wait_for_a_person(conn, scripted, sentence):
+    pipeline.run([vendor_invoice(f"Please find invoice INV-48213. Amount due: $180.00. {sentence}")], scripted, conn)
+    assert conn.execute("SELECT status FROM actions").fetchone()[0] == "pending_approval"
+    assert "bank details" in conn.execute("SELECT reason FROM approval_queue").fetchone()[0]

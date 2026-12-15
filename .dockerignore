@@ -4,3 +4,11 @@ out
 __pycache__
 .pytest_cache
 .env*
+tests
+.github
+.delivery
+portfolio
+HANDOFF.md
+WALKTHROUGH.md
+*.mp4
+*.db

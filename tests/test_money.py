@@ -386,3 +386,14 @@ def test_a_dollar_amount_beside_another_currency_is_not_an_amount_the_model_can_
     pipeline.run([invoice(shown, "inv")], model_invoice(amount=100.00), conn)
     assert conn.execute("SELECT status FROM records").fetchone()[0] == "needs_review"
     assert conn.execute("SELECT count(*) FROM actions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("text", ["$480.00 rand", "$480.00 won", "480 won", "R 480 rand", "480.00 rand",
+                                  "$480.00, payable in rand"])
+def test_rand_and_won_are_currencies(text):
+    found = money.mentions(f"Amount due: {text}")
+    assert found and all(m.value is None for m in found), found
+
+
+def test_won_as_a_verb_further_along_the_line_does_not_hold_a_dollar_amount():
+    assert money.mentions("Amount due: $480.00 for the tender we won in May")[0].value == Decimal("480.00")

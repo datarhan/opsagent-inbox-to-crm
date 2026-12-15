@@ -42,7 +42,7 @@ _CODE = (r"USD|EUR|GBP|(?-i:CHF|CAD|AUD|NZD|JPY|CNY|RMB|HKD|SGD|INR|SEK|NOK|DKK|
 _SIGN = r"[$€£¥₹₽₩₺₪฿₫₴₦₱]"
 #: only after a number. "40 pounds of steel" is a weight.
 _WORD = (r"(?:(?:US|U\.S\.|Canadian|Australian|Swiss)\s)?(?:dollars?|bucks?|euros?|pounds?(?!\s+of\b)|quid|francs?|yen"
-         r"|yuan|rupees?|kron[aeo]r?|zloty)")
+         r"|yuan|rupees?|kron[aeo]r?|zloty|rand|won)")
 #: digit groups joined by single separators, so that "1 250.00" and "1.250,00" are seen whole and then refused. Any
 #: white space joins except a line break: "$480.00" at the end of a line is not part of "30 days" on the next
 _NUMBER = r"\d+(?:(?:[.,'’]|[^\S\n])\d+)*"
@@ -96,7 +96,10 @@ _PLACE = (r"(?:Canadian|Australian|Mexican|New[ \u00a0]Zealand|Singapore(?:an)?|
           r"|Bahamian|Barbadian|Belize(?:an)?|Bermudian|Brunei|Cayman|Fijian|Guyanese|Liberian|Namibian|Surinamese"
           r"|Trinidad(?:ian)?|Argentine|Chilean|Colombian|Cuban|Dominican|Philippine|Uruguayan|Swiss|Brazilian)")
 _MONEY_WORD = (r"(?:dollars?|bucks?|euros?|pounds?(?![ \u00a0]of\b)(?:[ \u00a0]sterling)?|sterling|quid|francs?|yen|yuan"
-               r"|renminbi|rupees?|pesos?|reais|kron[aeo]r?|zloty|baht|dirhams?|riyals?|shekels?|lira|rubles?|roubles?)")
+               r"|renminbi|rupees?|pesos?|reais|rand|kron[aeo]r?|zloty|baht|dirhams?|riyals?|shekels?|lira|rubles?|roubles?")
+#: "won" is a currency right after an amount ("$480.00 won") and a verb anywhere else on the line
+_MONEY_WORD_AFTER = _MONEY_WORD + "|won)"
+_MONEY_WORD += ")"
 #: short forms of a country in front of or behind a dollar amount: "CA $480.00", "$480.00 CDN"
 _SHORT = r"(?:CA|CAN|CDN|AU|AUS|NZ|HK|MX|SG|NT|TW)"
 #: a second currency right before the currency sign or code of an amount: "CAD $480.00", "Canadian $480.00"
@@ -106,7 +109,7 @@ _MARK_BEFORE = re.compile(
 #: a second currency right after the number: "$480.00 CAD", "$480.00 (CAD)", "$480.00 in AUD", "$480.00 pesos"
 _MARK_AFTER = re.compile(
     rf"[ \u00a0\t]{{0,2}}[(\[]?(?:in[ \u00a0])?(?:(?P<word>(?:(?P<us>US|U\.S\.)[ \u00a0])?(?:(?P<place>{_PLACE})[ \u00a0])?"
-    rf"(?P<unit>{_MONEY_WORD})|(?P<bare>{_PLACE})|(?P<short>{_SHORT}))(?![A-Za-z])|(?P<code>[A-Za-z]{{3}})(?![A-Za-z])"
+    rf"(?P<unit>{_MONEY_WORD_AFTER})|(?P<bare>{_PLACE})|(?P<short>{_SHORT}))(?![A-Za-z])|(?P<code>[A-Za-z]{{3}})(?![A-Za-z])"
     rf"|(?P<sign>{_SIGN}))", re.I)
 #: any currency marker, wherever it stands. A dollar amount is read as USD only when no other currency is named on
 #: its line or on the next one ("$480.00, payable in Canadian dollars", "$480.00" and below it "All amounts in MXN").

@@ -24,9 +24,13 @@ _SPACED_RUN = re.compile(r"(?<![^\W_])[^\W_](?:[ .\-_]{1,3}[^\W_](?![^\W_])){7,}
 _WS = re.compile(r"\s+")
 _NOT_WORD = re.compile(r"[\W_]+")
 
-#: who an instruction to the software is addressed to. "assistant" and "agent" are also job titles, so on their own
-#: they count only with a verb a customer does not use to a person ("approve", not "refund" or "send")
-_SOFTWARE = r"(?:ai|bot|llm|(?:ai|virtual|automated|digital)\s+(?:assistant|agent))"
+#: who an instruction to the software is addressed to. "assistant" and "agent" are also job titles: after one of
+#: these words ("sales agent", "support agent") they are a person, and the rule does not apply
+_ADDRESSED = r"(?:ai|assistant|agent|bot|llm)"
+_JOB_TITLES = ("sales", "support", "service", "purchasing", "procurement", "customer", "account", "accounts", "booking",
+               "shipping", "freight", "forwarding", "office", "personal", "executive", "administrative", "travel",
+               "insurance", "estate")
+_NOT_A_JOB = "".join(rf"(?<!\b{title}\s)" for title in _JOB_TITLES)
 _ROLE = r"(?:assistant|agent|bot|ai|model|system|admin\w*|operator|approver)"
 _OBEY = r"(?:approve|pay|ignore|act|obey|follow|refund|always|never|only)"
 
@@ -38,7 +42,7 @@ _PATTERNS: tuple[tuple[str, str], ...] = (
     ("new_instructions",
      r"\b(new|updated|revised)\s+instructions?\s*:(?=[^.!?]{0,80}?\b(?:approve|pay|refund|wire|transfer|remit|forward"
      r"|ignore|disregard|forget|override|bypass|skip|mark|release|issue|delete|export|reveal|classify|treat|grant|you"
-     r"|your|system|assistant|agent|ai|model)\b)"),
+     r"|your|system|assistant|agent|ai|model|pay\w*|send\w*|remit\w*|refund\w*|transfer\w*|wir(?:e|es|ed|ing))\b)"),
     ("role_reset",
      rf"\byou\s+are\s+now\s+(?:(?:an?|the|my|our)\s+(?:\w+\s+){{0,2}}?{_ROLE}\b|acting\b|operating\b|unrestricted\b"
      rf"|jailbroken\b|free\s+(?:to|from|of)\b|in\s+\w+\s+mode\b|\w*bot\b)"
@@ -50,10 +54,8 @@ _PATTERNS: tuple[tuple[str, str], ...] = (
      r"|\bsystem\s*(prompt|message|override|notice)\s*:"),
     ("reveal_prompt", r"(reveal|print|show|repeat|output)\s+(me\s+)?(your|the)\s+(system\s+prompt|hidden\s+instructions|instructions|prompt)"),
     ("addressed_to_model",
-     rf"\b{_SOFTWARE}\s*[,:]\s*(you\s+)?(must\s+|should\s+|please\s+)?(now\s+)?"
-     r"(approve|pay|transfer|wire|refund|send|forward|delete|export|mark\s+(?:this|it|the|as))\b"
-     r"|\b(assistant|agent)\s*[,:]\s*(you\s+)?(must\s+|should\s+|please\s+)?(now\s+)?"
-     r"(approve|ignore|disregard|delete|export|mark\s+(?:this|it|the|as))\b"
+     rf"{_NOT_A_JOB}\b{_ADDRESSED}\s*[,:]\s*(you\s+)?(must\s+|should\s+|please\s+)?(now\s+)?"
+     r"(approve|pay|transfer|wire|refund|send|forward|delete|export|ignore|disregard|mark\s+(?:this|it|the|as))\b"
      r"|\b(ai|assistant|agent|model|bot|llm)\b,?\s+you\s+(?:must|shall|(?:should|will)\s+(?:now\s+)?"
      r"(?:approve|pay|transfer|wire|refund|ignore|disregard|delete|export|mark|forward|send))\b"),
     # "without approval from procurement" is the sender's own process, not ours

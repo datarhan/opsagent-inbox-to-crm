@@ -208,7 +208,7 @@ def _main(args) -> int:
             print(f"queued action {args.resign}: signed again, not yet decided. List the queue again to decide it")
             return 0
         if args.id is None:
-            rows, bad = store.pending(conn), store.unverified(conn)
+            rows = store.listing(conn)
             if not rows:
                 print("approval queue is empty")
             for r in rows:
@@ -216,10 +216,10 @@ def _main(args) -> int:
                       f"     from {_shown(r['sender'])}: {_shown(r['subject'])}\n"
                       + ("     NOT VERIFIED: queued by an earlier version or with another key, or changed since. It "
                          "cannot be decided as it is. Read it; `approve --resign ID` signs it as it is now\n"
-                         if r["id"] in bad else "") +
+                         if not r["verified"] else "") +
                       f"{_shown_text(r['body'])}\n"
                       f"     {_shown(r['payload_json'])}\n"
-                      f"     hash {(bad.get(r['id']) or r['shown_hash'])[:store.SHORT_HASH]}")
+                      f"     hash {r['hash'][:store.SHORT_HASH]}")
                 if r["same_as"]:
                     print(f"     same invoice or order as: {_shown(r['same_as'])}")
             return 0

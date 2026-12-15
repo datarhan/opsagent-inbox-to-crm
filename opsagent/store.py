@@ -564,6 +564,27 @@ def unverified(conn: sqlite3.Connection) -> dict[int, str]:
             for row in conn.execute(_QUEUED + " WHERE q.status = 'pending'").fetchall() if not _verifies(conn, row)}
 
 
+def listing(conn: sqlite3.Connection) -> list[dict]:
+    """The pending queue for a person to read: each row with `verified` and `hash`, all from one read.
+
+    hash is what to pass back as expect: the approval hash of a row that verifies, and for one that does not the
+    digest of its content as read here. Content and hash come from the same row of the same query, so what is
+    printed is what was hashed.
+    """
+    rows = conn.execute(
+        _QUEUED.replace(" FROM approval_queue q", ", r.message_id, q.created_at,"
+                        " (SELECT group_concat(r2.message_id || ' (' || a2.status || ')', ', ') FROM actions a2"
+                        "  JOIN records r2 ON r2.message_hash = a2.message_hash"
+                        "  WHERE a2.dedup_key = a.dedup_key AND a2.id != a.id) AS same_as FROM approval_queue q", 1)
+        + " WHERE q.status = 'pending' ORDER BY q.id").fetchall()
+    out = []
+    for row in rows:
+        verified = _verifies(conn, row)
+        out.append({**dict(row), "verified": verified,
+                    "hash": row["payload_hash"] if verified else _as_it_is(conn, row)})
+    return out
+
+
 def resign(conn: sqlite3.Connection, queue_id: int, by: str, expect: str) -> None:
     """A person has read a pending row that does not verify, as it is now, and signs it with the key.
 

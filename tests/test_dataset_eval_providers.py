@@ -98,10 +98,13 @@ def test_readme_queue_counts_match_a_fresh_run(conn, scripted):
     rows = (("over the limit", "is over the"), ("not on the approved list", "vendor list", "on file"),
             ("states no amount", "missing its amount", "does not state an amount"),
             ("names no order", "does not name an order"),
-            ("not read with certainty", "cannot be read", "several different"),
+            ("not read with certainty", "cannot be read", "several different", "in thousands"),
             ("is zero", "is zero", "currency"),
             ("not in the expected form", "not in the expected form"),
-            ("changed bank details", "changed bank details"), ("Possible duplicate", "possible duplicate"))
+            ("credit note", "credit note"),
+            ("changed bank details", "changed bank details", "states bank details"),
+            ("Possible duplicate", "possible duplicate"), ("24 hours", "24 hours"),
+            ("released from quarantine", "was released from"))
     counts = Counter()
     for reason, in conn.execute("SELECT reason FROM approval_queue"):
         counts[next(label for label, *marks in rows if any(m in reason for m in marks))] += 1

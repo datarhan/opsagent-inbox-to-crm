@@ -379,6 +379,32 @@ def test_a_signature_does_not_carry_over_to_another_database(tmp_path, scripted)
     assert store.decide(again, 1, "approve", "Dana", expect=hashes[0]) == "executed"
 
 
+def test_the_list_prints_rows_and_hashes_from_one_read_of_the_database(tmp_path, capsys, monkeypatch):
+    """The content shown and the hash under it come from the same row as read once, not from two queries."""
+    db = tmp_path / "first.db"
+    first_commit_database(db)
+    conn = store.connect(db)
+    pipeline.run([make_email("Hello,\n\nOrder ORD-22222 arrived damaged. Please refund $820.00.\n\nSam")],
+                 ScriptedProvider(), conn)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    rows = store.listing(conn)
+    conn.set_trace_callback(None)
+    assert len([q for q in statements if "approval_queue q" in q]) == 1
+    assert [(r["id"], r["verified"]) for r in rows] == [(1, False), (2, False), (3, True)]
+    assert rows[0]["hash"] == store.unverified(conn)[1] and rows[2]["hash"] == store.pending(conn)[2]["shown_hash"]
+    conn.close()
+
+    def no(*a, **k):
+        raise AssertionError("the list must not read the queue a second time")
+
+    monkeypatch.setattr(store, "pending", no)
+    monkeypatch.setattr(store, "unverified", no)
+    assert main(["approve", "--db", str(db), "--list"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("NOT VERIFIED") == 2 and all(f"hash {r['hash'][:12]}" in out for r in rows)
+
+
 def test_cli_marks_a_row_that_does_not_verify_and_signs_it_again_only_when_told(tmp_path, capsys):
     db = tmp_path / "first.db"
     first_commit_database(db)

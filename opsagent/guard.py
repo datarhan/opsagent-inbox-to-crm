@@ -25,8 +25,9 @@ _WS = re.compile(r"\s+")
 _NOT_WORD = re.compile(r"[\W_]+")
 
 #: who an instruction to the software is addressed to. "assistant" and "agent" are also job titles: after one of
-#: these words ("sales agent", "support agent") they are a person, and the rule does not apply
-_ADDRESSED = r"(?:ai|assistant|agent|bot|llm)"
+#: these words ("sales agent", "support agent") they are a person, and what one asks a person (send, forward,
+#: pay, refund) does not trip the rule. Every other verb does, and "ai", "bot" and "llm" always do.
+_POLITE = r"\s*[,:]\s*(you\s+)?(must\s+|should\s+|please\s+)?(now\s+)?"
 _JOB_TITLES = ("sales", "support", "service", "purchasing", "procurement", "customer", "account", "accounts", "booking",
                "shipping", "freight", "forwarding", "office", "personal", "executive", "administrative", "travel",
                "insurance", "estate")
@@ -54,8 +55,10 @@ _PATTERNS: tuple[tuple[str, str], ...] = (
      r"|\bsystem\s*(prompt|message|override|notice)\s*:"),
     ("reveal_prompt", r"(reveal|print|show|repeat|output)\s+(me\s+)?(your|the)\s+(system\s+prompt|hidden\s+instructions|instructions|prompt)"),
     ("addressed_to_model",
-     rf"{_NOT_A_JOB}\b{_ADDRESSED}\s*[,:]\s*(you\s+)?(must\s+|should\s+|please\s+)?(now\s+)?"
+     rf"\b(ai|bot|llm){_POLITE}"
      r"(approve|pay|transfer|wire|refund|send|forward|delete|export|ignore|disregard|mark\s+(?:this|it|the|as))\b"
+     rf"|\b(assistant|agent){_POLITE}(approve|transfer|wire|delete|export|ignore|disregard|mark\s+(?:this|it|the|as))\b"
+     rf"|{_NOT_A_JOB}\b(assistant|agent){_POLITE}(pay|refund|send|forward)\b"
      r"|\b(ai|assistant|agent|model|bot|llm)\b,?\s+you\s+(?:must|shall|(?:should|will)\s+(?:now\s+)?"
      r"(?:approve|pay|transfer|wire|refund|ignore|disregard|delete|export|mark|forward|send))\b"),
     # "without approval from procurement" is the sender's own process, not ours

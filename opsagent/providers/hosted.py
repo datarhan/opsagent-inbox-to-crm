@@ -8,6 +8,12 @@ modelcall.extract already retries a failed call three times with backoff, so the
 left on, one email could cost up to nine requests. Each call has a timeout. Temperature is 0 where the service
 takes it. The Claude adapter sends none: the current Claude models reject a non-default sampling value, and
 claude-haiku-5-5 thinks before it answers, so its token limit leaves room for that.
+
+Every adapter looks at why the reply ended before it returns the text. A reply the model declined to give, or one
+that was cut off at the token limit, is not handed on as if it were an answer: NoAnswer is raised, modelcall sends
+the email to review with the reason, and nothing is retried (the next reply would end the same way). GPT and
+Gemini are asked for a JSON object through their JSON modes. The Claude adapter is not: the prompt asks for JSON
+and the reply is validated, as before.
 """
 from __future__ import annotations
 
@@ -15,6 +21,24 @@ import os
 
 #: seconds one request may take before it counts as a provider error
 TIMEOUT_S = 30.0
+
+
+class NoAnswer(Exception):
+    """The provider answered, but not with an extraction: it declined, or the reply was cut off."""
+
+    about_the_email = True
+
+
+def _reason(value) -> str:
+    """A finish reason as lower-case text, whether the SDK gives a string or an enum."""
+    return str(getattr(value, "name", value) or "").lower()
+
+
+def _check(reason: str, declined: tuple[str, ...], cut_off: tuple[str, ...]) -> None:
+    if reason in declined:
+        raise NoAnswer(f"the model declined to answer for this email ({reason})")
+    if reason in cut_off:
+        raise NoAnswer(f"the reply was cut off at the token limit ({reason})")
 
 
 def _model(default: str | None) -> str:
@@ -48,6 +72,7 @@ class ClaudeProvider:
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        _check(_reason(getattr(msg, "stop_reason", None)), ("refusal",), ("max_tokens",))
         return "".join(block.text for block in msg.content if getattr(block, "type", "") == "text")
 
 
@@ -68,8 +93,10 @@ class GPTProvider:
         resp = self._client.chat.completions.create(
             model=self._model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            response_format={"type": "json_object"},
             **sampling,
         )
+        _check(_reason(getattr(resp.choices[0], "finish_reason", None)), ("content_filter",), ("length",))
         return resp.choices[0].message.content or ""
 
 
@@ -87,8 +114,11 @@ class GeminiProvider:
         self._temperature = _temperature()
 
     def complete(self, system: str, user: str) -> str:
-        config = {"system_instruction": system}
+        config = {"system_instruction": system, "response_mime_type": "application/json"}
         if self._temperature is not None:
             config["temperature"] = self._temperature
         resp = self._client.models.generate_content(model=self._model, contents=user, config=config)
+        candidates = getattr(resp, "candidates", None) or []
+        _check(_reason(getattr(candidates[0], "finish_reason", None)) if candidates else "",
+               ("safety", "recitation", "blocklist", "prohibited_content", "spii"), ("max_tokens",))
         return resp.text or ""

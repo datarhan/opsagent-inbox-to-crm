@@ -185,7 +185,8 @@ def test_hosted_adapters_with_stand_in_clients():
     assert gemini.complete("sys", "usr") == "{}"
     # the system prompt goes in as the system instruction, not in front of the email it must not obey
     assert seen["gemini"]["contents"] == "usr"
-    assert seen["gemini"]["config"] == {"system_instruction": "sys", "temperature": 0}
+    assert seen["gemini"]["config"] == {"system_instruction": "sys", "temperature": 0,
+                                        "response_mime_type": "application/json"}
 
 
 def test_temperature_can_be_left_to_the_model(monkeypatch):

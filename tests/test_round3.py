@@ -455,3 +455,79 @@ def test_a_database_locked_by_another_process_is_a_clean_error(tmp_path, capsys,
         other.rollback()
     err = capsys.readouterr().err
     assert "in use" in err and "Traceback" not in err
+
+
+# --- hosted adapters: why a reply ended, and JSON mode -----------------------------------------------------------
+
+def _ns(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def _claude(stop_reason, text='{"category": "spam", "confidence": 0.9}'):
+    from opsagent.providers.hosted import ClaudeProvider
+    reply = _ns(stop_reason=stop_reason, content=[_ns(type="text", text=text)])
+    return ClaudeProvider(client=_ns(messages=_ns(create=lambda **kw: reply)), model="m")
+
+
+def _gpt(finish_reason, seen=None):
+    from opsagent.providers.hosted import GPTProvider
+    def create(**kw):
+        if seen is not None:
+            seen.update(kw)
+        return _ns(choices=[_ns(finish_reason=finish_reason, message=_ns(content='{"category": "spam"'))])
+    return GPTProvider(client=_ns(chat=_ns(completions=_ns(create=create))), model="m")
+
+
+def _gemini(finish_reason, seen=None):
+    from opsagent.providers.hosted import GeminiProvider
+    def generate(**kw):
+        if seen is not None:
+            seen.update(kw)
+        return _ns(text='{"category": "spam"', candidates=[_ns(finish_reason=finish_reason)])
+    return GeminiProvider(client=_ns(models=_ns(generate_content=generate)), model="m")
+
+
+@pytest.mark.parametrize("provider, word", [
+    (lambda: _claude("refusal"), "declined"), (lambda: _claude("max_tokens"), "cut off"),
+    (lambda: _gpt("content_filter"), "declined"), (lambda: _gpt("length"), "cut off"),
+    (lambda: _gemini("SAFETY"), "declined"), (lambda: _gemini("MAX_TOKENS"), "cut off"),
+])
+def test_a_reply_the_model_declined_or_did_not_finish_sends_the_email_to_review_with_the_reason(provider, word):
+    from opsagent.modelcall import CallStats, ProviderRejected, extract
+    stats = CallStats()
+    with pytest.raises(ProviderRejected) as err:
+        extract(make_email("Hello, a quote for 40 pallet jacks please."), provider(), stats, sleep=lambda s: None)
+    assert word in str(err.value)
+    assert stats.calls == 1                         # not retried and not "repaired": the next reply would be the same
+
+
+def test_a_finished_reply_is_returned_whatever_the_sdk_calls_the_reason():
+    assert json.loads(_claude("end_turn").complete("s", "u"))["category"] == "spam"
+    assert _gpt("stop").complete("s", "u") and _gemini("STOP").complete("s", "u")
+    from types import SimpleNamespace
+    assert _gemini(SimpleNamespace(name="STOP")).complete("s", "u")       # the SDK's enum has a name
+
+
+def test_gpt_and_gemini_are_asked_for_json():
+    seen = {}
+    _gpt("stop", seen).complete("s", "u")
+    assert seen["response_format"] == {"type": "json_object"}
+    seen = {}
+    _gemini("STOP", seen).complete("s", "u")
+    assert seen["config"]["response_mime_type"] == "application/json"
+
+
+def test_an_adapter_that_does_not_fit_its_sdk_stops_the_run_at_the_first_email(conn):
+    class Misfit:
+        name = "misfit"
+        calls = 0
+
+        def complete(self, system, user):
+            Misfit.calls += 1
+            raise TypeError("create() got an unexpected keyword argument 'response_format'")
+
+    emails = [make_email(f"Hello, a quote for {n} pallet jacks please.", id=f"q{n}") for n in range(1, 6)]
+    stats = pipeline.run(emails, Misfit(), conn, sleep=lambda s: None)
+    assert Misfit.calls == 1 and "TypeError" in stats.stopped and "adapter" in stats.stopped
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0

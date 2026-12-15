@@ -7,7 +7,10 @@ The ways to give up are kept apart:
   is also about the email: ProviderRejected is raised at once, and the caller sends the email to review;
 - a provider that stays down (timeout, connection error, 5xx, rate limit) says nothing about the email:
   ProviderUnavailable is raised after the retries and the caller stores nothing, so a later run reads it again;
+- a reply the model declined to give, or one cut off at the token limit (the adapters raise for these), is
+  about the email as well, and the reason goes into the review note;
 - a rejected API key or an unknown model id raises ProviderAuthError at once: every later call would fail too.
+  So does a TypeError or AttributeError from the adapter: it and the installed SDK do not fit.
 """
 from __future__ import annotations
 
@@ -110,6 +113,11 @@ def extract(email: Email, provider, stats: CallStats, sleep=time.sleep, backoff_
             except Exception as exc:  # any SDK or network error: retry, then leave the email for a later run
                 stats.provider_errors += 1
                 stats.notes.append(f"{email.id}: provider error {type(exc).__name__}")
+                if isinstance(exc, (TypeError, AttributeError)):
+                    raise ProviderAuthError(f"the {getattr(provider, 'name', 'provider')} adapter and the installed "
+                                            f"SDK do not fit ({type(exc).__name__}: {str(exc)[:200]})") from exc
+                if getattr(exc, "about_the_email", False):
+                    raise ProviderRejected(str(exc)) from exc
                 if _is_auth_error(exc):
                     raise ProviderAuthError(
                         f"the provider rejected the credentials or the model id ({type(exc).__name__})") from exc

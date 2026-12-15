@@ -9,10 +9,12 @@ from decimal import Decimal
 from opsagent import guard, money, store, textnorm
 from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MAX_EMAIL_CHARS, MIN_CONFIDENCE,
                              ORDER_ID_FORMAT, SPAM_SENDER_DOMAINS)
-from opsagent.modelcall import CallStats, ProviderAuthError, ProviderUnavailable, extract
+from opsagent.modelcall import CallStats, ProviderAuthError, ProviderRejected, ProviderUnavailable, extract
 
 #: a run stops when this many emails in a row get no reply from the provider: it is down, not the emails
 MAX_EMAILS_WITHOUT_REPLY = 5
+#: an email that got no reply in this many runs goes to review, so one email cannot be retried for ever
+MAX_RUNS_WITHOUT_REPLY = 3
 from opsagent.schemas import Email, Extraction
 
 
@@ -173,7 +175,8 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     hits = guard.scan(email.subject, email.body, email.sender)
     if hits:
         return _record(email, name, category="injection", status="quarantined", route="guard", notes=hits), None
-    # 4. model: classify and extract, validated against the schema. A provider that stays down raises here
+    # 4. model: classify and extract, validated against the schema. A provider that stays down, or that refuses
+    #    this request, raises here; run decides what that means for the email
     kwargs = {"sleep": sleep} if sleep is not None else {}
     ex = extract(email, provider, stats, **kwargs)
     if ex is None:
@@ -205,34 +208,91 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
         sleep=None) -> RunStats:
     """Process the emails that are not stored yet.
 
-    An email the provider gave no reply for is not stored, so a later run picks it up. The run stops early on a
-    rejected API key, and after MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply; stats.stopped says why.
+    A request the provider refuses for its content (a bad request, a content filter) sends that email to review
+    and the run goes on. An email the provider gave no reply for (timeout, 5xx, rate limit) is not stored, so a
+    later run reads it again, at most MAX_RUNS_WITHOUT_REPLY times; then it goes to review too. Emails that
+    failed before are tried after the fresh ones, so they cannot keep the rest of the inbox waiting.
+
+    The run stops early, and stats.stopped says why, on a rejected API key or model id, after
+    MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails in a row are
+    refused before the provider has accepted a single one (a setting the provider rejects, not the emails).
     """
     stats = RunStats()
-    without_reply = 0
+    failed_before = store.retry_runs(conn)
+    todo = []
     for email in emails:
         stats.seen += 1
         if store.has_record(conn, email.message_hash):
             stats.skipped += 1
-            continue
+        else:
+            todo.append(email)
+    todo.sort(key=lambda email: email.message_hash in failed_before)     # stable: fresh emails first
+
+    def store_record(record: dict, action: dict | None) -> None:
+        if store.save(conn, record, action):
+            stats.new += 1
+        else:
+            stats.skipped += 1
+
+    no_reply: list[Email] = []          # outage-type failures of this run
+    refused: list[dict] = []            # review records held back until the provider has accepted one request
+    accepted = reached = 0              # valid replies; replies of any kind, a refusal included
+    in_a_row = 0
+    outage = False
+    for email in todo:
         try:
             record, action = decide(email, provider, stats.model, threshold, sleep)
         except ProviderAuthError as exc:
             stats.left_for_next_run += 1
             stats.stopped = str(exc)
             break
+        except ProviderRejected as exc:
+            reached += 1
+            in_a_row = 0
+            record = _record(email, provider.name, category="other", status="needs_review", route="model",
+                             notes=[str(exc)])
+            if accepted:
+                store_record(record, None)
+                continue
+            refused.append(record)
+            if len(refused) >= MAX_EMAILS_WITHOUT_REPLY:
+                stats.stopped = (f"the provider refused the first {len(refused)} emails it was sent; "
+                                 "check the model id and its settings")
+                break
+            continue
         except ProviderUnavailable:
-            # no record: has_record stays false, so the next run reads this email again
-            stats.left_for_next_run += 1
-            without_reply += 1
-            if without_reply >= MAX_EMAILS_WITHOUT_REPLY:
-                stats.stopped = f"the provider gave no reply for {without_reply} emails in a row"
+            no_reply.append(email)
+            in_a_row += 1
+            if in_a_row >= MAX_EMAILS_WITHOUT_REPLY:
+                stats.stopped = f"the provider gave no reply for {in_a_row} emails in a row"
+                outage = True
                 break
             continue
         if record["route"] == "model":
-            without_reply = 0   # the provider answered; emails settled by the rules or the guard say nothing
-        if store.save(conn, record, action):
-            stats.new += 1
+            # the provider answered; emails settled by the rules or the guard say nothing about it
+            in_a_row = 0
+            reached += 1
+            accepted += 1
+            for held in refused:
+                store_record(held, None)
+            refused = []
+        store_record(record, action)
+
+    if refused and stats.stopped is None:
+        for held in refused:            # a few refusals and no sign of a wrong setting: they are about the emails
+            store_record(held, None)
+    else:
+        stats.left_for_next_run += len(refused)
+    # A run that ended as an outage with no reply at all is not held against an email, unless the email already
+    # failed in a run where the provider was up: then it has a record of its own, and the cap must be reachable
+    # when such emails are the only ones left.
+    provider_was_up = stats.stopped is None or (outage and reached > 0)
+    for email in no_reply:
+        counted = provider_was_up or failed_before.get(email.message_hash, 0) > 0
+        runs = store.note_no_reply(conn, email.message_hash, counted)
+        if counted and runs >= MAX_RUNS_WITHOUT_REPLY:
+            store_record(_record(email, provider.name, category="other", status="needs_review", route="model",
+                                 notes=[f"no reply from the provider in {runs} runs"]), None)
         else:
-            stats.skipped += 1
+            stats.left_for_next_run += 1
     return stats

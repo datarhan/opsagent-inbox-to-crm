@@ -221,7 +221,111 @@ def test_one_email_the_provider_cannot_answer_does_not_stop_the_others(conn):
     assert [r[0] for r in conn.execute("SELECT message_id FROM records ORDER BY message_id")] == ["first", "third"]
 
 
+class Moody:
+    """Answers as a lead, except for emails whose text has a marker: those raise the given error every time."""
+
+    name = "moody"
+
+    def __init__(self, error, marker="poison"):
+        self.error, self.marker, self.calls = error, marker, []
+
+    def complete(self, system, user):
+        self.calls.append(user)
+        if self.marker in user:
+            raise self.error
+        return json.dumps({"category": "lead", "confidence": 0.9})
+
+
+def quotes(*names):
+    return [make_email(f"We'd like a quote, {n}.", id=n) for n in names]
+
+
+def statuses(conn):
+    return dict(conn.execute("SELECT message_id, status FROM records"))
+
+
 @pytest.mark.parametrize("error", [
+    type("BadRequestError", (Exception,), {"status_code": 400})("content filter"),
+    type("APIStatusError", (Exception,), {"status_code": 413})("too large"),
+    type("ClientError", (Exception,), {"code": 422})("unprocessable"),
+    type("ContentFilterFinishReasonError", (Exception,), {})("filtered"),
+])
+def test_an_email_the_provider_refuses_goes_to_review_and_the_others_are_processed(conn, error):
+    provider = Moody(error)
+    stats = pipeline.run(quotes("a", "poison-1", "b", "poison-2", "c"), provider, conn, sleep=lambda s: None)
+    assert statuses(conn) == {"a": "processed", "b": "processed", "c": "processed",
+                              "poison-1": "needs_review", "poison-2": "needs_review"}
+    assert (stats.new, stats.left_for_next_run, stats.stopped) == (5, 0, None)
+    assert len(provider.calls) == 5                                    # a refusal is not retried
+    assert "refused" in conn.execute("SELECT notes_json FROM records WHERE message_id = 'poison-1'").fetchone()[0]
+    assert pipeline.run(quotes("a", "poison-1", "b", "poison-2", "c"), provider, conn).model.calls == 0
+
+
+def test_refused_emails_at_the_head_of_the_inbox_do_not_stop_the_run(conn):
+    names = [f"poison-{n}" for n in range(4)] + ["a", "poison-9", "b"]
+    stats = pipeline.run(quotes(*names), Moody(type("BadRequestError", (Exception,), {})("no")), conn)
+    assert stats.stopped is None and stats.new == 7
+    assert sorted(k for k, v in statuses(conn).items() if v == "processed") == ["a", "b"]
+
+
+def test_a_provider_that_refuses_everything_is_a_wrong_setting_not_bad_emails(conn):
+    """For example a model that rejects the temperature: every request is a 400. Nothing goes to review for it."""
+    provider = Moody(type("BadRequestError", (Exception,), {"status_code": 400})("unsupported parameter"), marker="quote")
+    emails = quotes(*"abcdefgh")
+    stats = pipeline.run(emails, provider, conn)
+    assert stats.stopped and "refused the first 5" in stats.stopped and stats.left_for_next_run == 5
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+    assert pipeline.run(emails, Moody(None, marker="never"), conn).new == 8
+
+
+def test_an_email_that_never_gets_a_reply_goes_to_review_after_three_runs(conn):
+    provider = Moody(TimeoutError("read timed out"))
+    emails = quotes("a", "poison", "b")
+    first = pipeline.run(emails, provider, conn, sleep=lambda s: None)
+    assert (first.new, first.left_for_next_run, first.stopped) == (2, 1, None)
+    second = pipeline.run(emails + quotes("c"), provider, conn, sleep=lambda s: None)
+    assert (second.new, second.left_for_next_run) == (1, 1) and "poison" not in statuses(conn)
+    third = pipeline.run(emails, provider, conn, sleep=lambda s: None)       # nothing else left to answer
+    assert (third.new, third.left_for_next_run, third.stopped) == (1, 0, None)
+    row = conn.execute("SELECT status, route, notes_json FROM records WHERE message_id = 'poison'").fetchone()
+    assert (row["status"], row["route"]) == ("needs_review", "model") and "in 3 runs" in row["notes_json"]
+    assert conn.execute("SELECT count(*) FROM actions").fetchone()[0] == 3     # the three leads, nothing for it
+    assert conn.execute("SELECT count(*) FROM provider_retries").fetchone()[0] == 0
+    calls = len(provider.calls)
+    assert pipeline.run(emails, provider, conn).model.calls == 0 and len(provider.calls) == calls
+
+
+def test_emails_that_failed_before_are_tried_last_so_they_cannot_block_the_inbox(conn):
+    provider = Moody(TimeoutError("read timed out"))
+    poison = [f"poison-{n}" for n in range(pipeline.MAX_EMAILS_WITHOUT_REPLY)]
+    emails = quotes(*poison, "a", "b")
+    first = pipeline.run(emails, provider, conn, sleep=lambda s: None)
+    assert first.stopped and first.new == 0                    # five in a row: looks like an outage, nothing counted
+    assert set(store.retry_runs(conn).values()) == {0}
+    second = pipeline.run(emails, provider, conn, sleep=lambda s: None)
+    assert statuses(conn) == {"a": "processed", "b": "processed"}      # the fresh ones went first this time
+    assert set(store.retry_runs(conn).values()) == {1}                 # the provider was up, so this run counts
+    for _ in range(2):
+        pipeline.run(emails, provider, conn, sleep=lambda s: None)
+    assert sorted(k for k, v in statuses(conn).items() if v == "needs_review") == poison
+
+
+def test_a_real_outage_stops_the_run_and_is_not_held_against_the_emails(conn):
+    emails = quotes(*"abcdefgh")
+    down = FixedProvider(ConnectionError("down"))
+    for _ in range(pipeline.MAX_RUNS_WITHOUT_REPLY + 2):
+        stats = pipeline.run(emails, down, conn, sleep=lambda s: None)
+        assert stats.stopped and "no reply" in stats.stopped and stats.new == 0
+        assert stats.left_for_next_run == pipeline.MAX_EMAILS_WITHOUT_REPLY
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 0
+    assert set(store.retry_runs(conn).values()) == {0}
+    back = pipeline.run(emails, FixedProvider({"category": "lead", "confidence": 0.9}), conn)
+    assert (back.new, back.stopped) == (8, None) and set(statuses(conn).values()) == {"processed"}
+    assert store.retry_runs(conn) == {}
+
+
+@pytest.mark.parametrize("error", [
+    type("NotFoundError", (Exception,), {"status_code": 404})("model: no-such-model"),
     type("AuthenticationError", (Exception,), {})("invalid x-api-key"),
     type("APIStatusError", (Exception,), {"status_code": 403})("forbidden"),
     type("ClientError", (Exception,), {"code": 400})("400 INVALID_ARGUMENT. API key not valid."),

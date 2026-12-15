@@ -1,9 +1,13 @@
 """One guarded model call: retry on provider errors, repair invalid output, then give up safely.
 
-Two ways to give up, and they are kept apart. Invalid output after the repairs is an answer about the email: extract
-returns None and the email goes to review. A provider that stays down says nothing about the email:
-ProviderUnavailable is raised and the caller stores nothing, so the next run reads the email again. A rejected API
-key raises ProviderAuthError at once, without retries: every later call would fail the same way.
+The ways to give up are kept apart:
+
+- invalid output after the repairs is an answer about the email: extract returns None, the email goes to review;
+- a request the provider refuses for what is in it (HTTP 400, 413 or 422: bad request, too large, content filter)
+  is also about the email: ProviderRejected is raised at once, and the caller sends the email to review;
+- a provider that stays down (timeout, connection error, 5xx, rate limit) says nothing about the email:
+  ProviderUnavailable is raised after the retries and the caller stores nothing, so a later run reads it again;
+- a rejected API key or an unknown model id raises ProviderAuthError at once: every later call would fail too.
 """
 from __future__ import annotations
 
@@ -28,11 +32,26 @@ class ProviderAuthError(ProviderUnavailable):
     """The provider refused the credentials. Retrying, or going on to the next email, cannot help."""
 
 
+class ProviderRejected(Exception):
+    """The provider answered, and refused this request for its content. Trying again cannot help this email."""
+
+
+def _status(exc: Exception):
+    return next((v for v in (getattr(exc, attr, None) for attr in ("status_code", "code")) if isinstance(v, int)), None)
+
+
+def _is_about_the_email(exc: Exception) -> bool:
+    """True for a refusal of this one request: bad request, too large, unprocessable, content filter."""
+    name = type(exc).__name__
+    return (name in ("BadRequestError", "RequestTooLargeError", "UnprocessableEntityError")
+            or "ContentFilter" in name or _status(exc) in (400, 413, 422))
+
+
 def _is_auth_error(exc: Exception) -> bool:
-    """True for the SDKs' rejected-key errors: by class name, or by an HTTP 401 or 403 status on the exception."""
-    if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+    """True for a rejected key or an unknown model: by class name, or by an HTTP 401, 403 or 404 status."""
+    if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError", "NotFoundError"):
         return True
-    if any(getattr(exc, attr, None) in (401, 403) for attr in ("status_code", "code")):
+    if _status(exc) in (401, 403, 404):
         return True
     return "api key not valid" in str(exc).lower() or "API_KEY_INVALID" in str(exc)   # Gemini answers 400 for this
 
@@ -74,7 +93,8 @@ def _json_object(text: str) -> dict:
 def extract(email: Email, provider, stats: CallStats, sleep=time.sleep, backoff_s: float = 0.5) -> Extraction | None:
     """Validated extraction, or None when the provider keeps returning invalid output.
 
-    Raises ProviderUnavailable when every attempt failed, and ProviderAuthError on a rejected key.
+    Raises ProviderRejected when the provider refuses this request, ProviderUnavailable when every attempt
+    failed for another reason, and ProviderAuthError on a rejected key or model id.
     """
     user = build_user(email)
     prompt = user
@@ -91,7 +111,10 @@ def extract(email: Email, provider, stats: CallStats, sleep=time.sleep, backoff_
                 stats.provider_errors += 1
                 stats.notes.append(f"{email.id}: provider error {type(exc).__name__}")
                 if _is_auth_error(exc):
-                    raise ProviderAuthError(f"the provider rejected the credentials ({type(exc).__name__})") from exc
+                    raise ProviderAuthError(
+                        f"the provider rejected the credentials or the model id ({type(exc).__name__})") from exc
+                if _is_about_the_email(exc):
+                    raise ProviderRejected(f"the provider refused this email ({type(exc).__name__})") from exc
                 if attempt + 1 < MAX_PROVIDER_ATTEMPTS:
                     sleep(backoff_s * (2**attempt))
         if reply is None:

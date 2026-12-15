@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS approval_queue (
     decided_at   TEXT,
     created_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provider_retries (
+    message_hash TEXT PRIMARY KEY,       -- an email the provider gave no reply for; it has no row in records yet
+    runs         INTEGER NOT NULL,       -- runs that count towards the cap (see pipeline.run)
+    updated_at   TEXT NOT NULL
+);
 """
 
 
@@ -159,6 +164,24 @@ def has_record(conn: sqlite3.Connection, message_hash: str) -> bool:
     return conn.execute("SELECT 1 FROM records WHERE message_hash = ?", (message_hash,)).fetchone() is not None
 
 
+def retry_runs(conn: sqlite3.Connection) -> dict[str, int]:
+    """Emails earlier runs got no reply for, with the number of runs counted so far."""
+    return {row[0]: row[1] for row in conn.execute("SELECT message_hash, runs FROM provider_retries")}
+
+
+def note_no_reply(conn: sqlite3.Connection, message_hash: str, counted: bool) -> int:
+    """Remember that a run got no reply for this email; returns the runs counted so far.
+
+    counted is False when the whole run looked like an outage: the email is remembered, so the next run tries it
+    after the fresh ones, but the outage is not held against it.
+    """
+    conn.execute(
+        "INSERT INTO provider_retries (message_hash, runs, updated_at) VALUES (?,?,?)"
+        " ON CONFLICT(message_hash) DO UPDATE SET runs = runs + excluded.runs, updated_at = excluded.updated_at",
+        (message_hash, int(counted), now()))
+    return conn.execute("SELECT runs FROM provider_retries WHERE message_hash = ?", (message_hash,)).fetchone()[0]
+
+
 def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
     """Write one email's record, action and approval request in one transaction. False if already stored.
 
@@ -178,6 +201,7 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None) -> bool:
         if cur.rowcount == 0:
             conn.execute("ROLLBACK")
             return False
+        conn.execute("DELETE FROM provider_retries WHERE message_hash = ?", (record["message_hash"],))
         if action is not None:
             reason, key = action["hold_reason"], dedup_key(action["type"], action["payload"])
             earlier = key and conn.execute(

@@ -40,7 +40,8 @@ flowchart TD
     C -- pass --> D{Injection guard<br/>pattern screen in code}
     D -- flagged --> Q[Record: quarantined<br/>no model call, no action]
     D -- clean --> E[Model: classify and extract<br/>JSON checked against a schema]
-    E -- no reply after 3 attempts --> N[Nothing stored:<br/>the next run reads it again]
+    E -- no reply after 3 attempts --> N[Nothing stored: the next run reads it again<br/>review after 3 such runs]
+    E -- provider refuses the request --> R
     E -- invalid, after 2 repairs --> R[Record: needs review<br/>no action]
     E -- model flags an injection attempt --> Q
     E -- model says spam --> I
@@ -155,7 +156,8 @@ comes from a fixed seed, and adding cases would have meant replacing existing em
 | The same order is written another way (`48213`, `#48213`, `ord 48213`) and slips past the duplicate check | Money moves without a person only when the invoice number is exactly `INV-` plus 4 to 6 digits and the order id exactly `ORD-` plus 5 digits (capitals, digits 0-9). Any other form is held, so two unattended actions for one id always have the same key. The two formats are set once in `opsagent/config.py` | `opsagent/config.py`, `opsagent/pipeline.py` |
 | A database from before the duplicate check | On opening, the key column is added and the key of every stored payment and refund is built, or rebuilt if an earlier rule made it, in one transaction, so a repeat of an invoice paid earlier is held. A crash leaves the database as it was; a second process opening it at the same time waits and finds the work done | `opsagent/store.py` |
 | The model returns invalid output | Pydantic schema, at most 2 repair tries that name the fields that failed, then the email goes to review. An amount must be a plain decimal (`1e2` is refused); text fields must be one line of printable characters | `opsagent/modelcall.py`, `opsagent/schemas.py` |
-| The provider is down | 3 attempts with exponential backoff. Then nothing is stored for that email, so the next run reads it again; the run stops after 5 such emails in a row. A rejected API key stops the run at the first call. `run` then exits with status 1 | `opsagent/modelcall.py`, `opsagent/pipeline.py` |
+| The provider is down | 3 attempts with exponential backoff (timeout, connection error, 5xx, rate limit). Then nothing is stored for that email, so the next run reads it again; the run stops after 5 such emails in a row. A rejected API key or an unknown model id stops the run at the first call. `run` then exits with status 1 | `opsagent/modelcall.py`, `opsagent/pipeline.py` |
+| One email makes the provider fail every time | A request the provider refuses for its content (HTTP 400, 413, 422, a content filter) sends that email to review at once and the run goes on. An email that gets no reply is tried in at most 3 runs, then goes to review; emails that failed before are tried after the fresh ones, so they cannot hold up the rest. A run that was an outage from its first call does not count against an email that has not failed on its own before. If the first 5 emails sent are all refused, the run stops and stores none of them: that is a setting the provider rejects, not the emails | `opsagent/modelcall.py`, `opsagent/pipeline.py`, `opsagent/store.py` |
 | The same email is processed twice | Primary key is a SHA-256 of the message; a stored email is skipped before any model call | `opsagent/store.py` |
 | A crash between the record and its action | One SQLite transaction per email | `opsagent/store.py` |
 | Someone signs an invoice with an approved vendor's name | Each approved vendor has one sender domain on file. An invoice is paid without a person only if the vendor name and the sender's domain both match; an email that announces changed bank details ("new IBAN", "our banking details have changed", "updated wire instructions") is held even then. That check is a short list of wordings, read after the same clean-up as the guard | `opsagent/config.py`, `opsagent/pipeline.py` |
@@ -209,7 +211,8 @@ narrower than that, and worth knowing:
 
 ## The database
 
-`out/opsagent.db` is SQLite with three tables.
+`out/opsagent.db` is SQLite with three tables, and a small fourth, `provider_retries`, that counts the runs in
+which an email got no reply from a hosted provider; it stays empty with the scripted provider.
 
 | Table | One row per | Key columns |
 | --- | --- | --- |
@@ -291,7 +294,8 @@ Each request has a 30 second timeout, and the SDKs' own retries are off, because
 failed call three times. The GPT and Gemini adapters send temperature 0 (`OPSAGENT_TEMPERATURE=default` leaves
 it out for a model that rejects the setting). The Claude adapter sends none, because the current Claude models
 reject a non-default value. A rejected API key stops the run at the first call, and an email that got no reply is
-not stored, so running the same command again picks up where the last run stopped.
+not stored, so running the same command again picks up where the last run stopped. An email that gets no reply
+in 3 runs, or that the provider refuses outright, goes to review.
 
 ## The demo page
 

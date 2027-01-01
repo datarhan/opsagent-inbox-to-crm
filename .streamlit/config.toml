@@ -1,0 +1,14 @@
+# For a page that anyone can open.
+[server]
+# The page takes no files, and no message it sends or gets is near these sizes (in MB; the defaults are 200).
+maxUploadSize = 1
+maxMessageSize = 10
+
+[client]
+# A visitor sees that something went wrong, not a traceback with paths and code.
+showErrorDetails = "none"
+toolbarMode = "viewer"
+
+[browser]
+# No usage data from visitors' browsers to Streamlit.
+gatherUsageStats = false

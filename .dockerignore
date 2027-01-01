@@ -12,3 +12,7 @@ HANDOFF.md
 WALKTHROUGH.md
 *.mp4
 *.db
+VIDEO_SCRIPT.md
+.DS_Store
+docs
+fly.toml

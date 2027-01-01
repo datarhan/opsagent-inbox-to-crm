@@ -149,7 +149,7 @@ with queue_tab:
                "been executed. The name below is stored as typed: this demo does not check who you are.")
     if "queue_notice" in st.session_state:
         st.warning(st.session_state.pop("queue_notice"))
-    name = st.text_input("Your name (stored with each decision)", "Demo visitor", key="approver")
+    name = st.text_input("Your name (stored with each decision)", "Demo visitor", key="approver", max_chars=80)
     for row in rows[:25]:
         with st.container(border=True):
             left, right = st.columns([4, 1])
@@ -167,7 +167,7 @@ with queue_tab:
                 if right.button(label, key=f"{decision}_{row['id']}"):
                     try:
                         # the hash ties the click to the row as it is shown here
-                        store.decide(conn, row["id"], decision, name or "Demo visitor", expect=row["shown_hash"])
+                        store.decide(conn, row["id"], decision, name[:80] or "Demo visitor", expect=row["shown_hash"])
                     except store.ApprovalError as exc:
                         st.session_state.queue_notice = f"Not decided: {exc}"
                     st.rerun()

@@ -13,7 +13,7 @@ can trust it: typed output, a prompt-injection guard, idempotent writes, human a
 Everything runs offline with no API key. In [one recorded run with a real model](#claude-alone-and-claude-inside-opsagent),
 Claude handled all 212 synthetic test emails correctly, with OpsAgent around it and also without it.
 
-**Live page:** [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app) (process the sample inbox, approve or reject held payments,
+**Live page:** [opsagent-demo.fly.dev](https://opsagent-demo.fly.dev) (process the sample inbox, approve or reject held payments,
 paste an email of your own).
 
 > **Read this first.** The default "model" is a scripted, rule-based provider, not an LLM. The 200 emails are
@@ -399,13 +399,15 @@ the run stops at the first email. `requirements-llm.txt` does not pin the three 
 
 ## The demo page
 
-Live at [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app); locally, `streamlit run app.py` opens a page where you process the sample inbox, paste an email of your own, and approve
+Live at [opsagent-demo.fly.dev](https://opsagent-demo.fly.dev); locally, `streamlit run app.py` opens a page where you process the sample inbox, paste an email of your own, and approve
 or reject what is waiting in the queue. It uses the scripted provider only. Each visitor gets a private temporary
 database that is not shared with other visitors; it is removed when a later visitor arrives more than 6 hours
 after its last use, when more than 200 session folders exist, or when the app restarts on a fresh container.
 A session takes at most 100 pasted emails. The page signs its queue rows with a key of its own in
 `~/.opsagent-page`, not with the command line's key. On the hosted page an email you paste is
-processed on the server that runs the page and is sent to no third party. `Dockerfile` serves the same page on port 8501, as a non-root user, with the pinned versions and without the tests.
+processed on the server that runs the page and is sent to no third party. `Dockerfile` serves the same page on port 8501, as a non-root user, with the pinned versions and without the tests. `fly.toml` puts that image on Fly.io: one small machine that is
+suspended when nobody is on the page and wakes on a visit. The page needs no login, holds no secret and runs code it cannot change;
+`.streamlit/config.toml` hides tracebacks and keeps requests small.
 
 ## What this proves and what it does not
 

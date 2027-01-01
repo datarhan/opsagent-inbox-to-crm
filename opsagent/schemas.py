@@ -25,6 +25,11 @@ _PLAIN_AMOUNT = re.compile(r"[0-9]{1,10}(?:\.[0-9]{1,2})?")
 
 Category = Literal["lead", "invoice", "support", "spam", "other"]
 IssueType = Literal["refund_request", "defect", "shipping", "account", "other"]
+Urgency = Literal["low", "normal", "high"]
+
+#: fields of Extraction written for the person who reads the email. No code decides anything on them
+BRIEF_FIELDS = ("wants", "urgency", "missing", "draft_reply")
+MAX_BRIEF_LINE, MAX_MISSING, MAX_DRAFT = 200, 5, 1500
 
 
 def parse_address(raw: str) -> str:
@@ -47,6 +52,10 @@ def parse_address(raw: str) -> str:
 def sender_key(raw: str) -> str:
     """Who an email is from, for counting: the address, or the whole header in lower case when it has no one address."""
     return parse_address(raw) or " ".join(raw.lower().split())
+
+
+def _brief_line(text: str) -> str:
+    return "".join(ch for ch in " ".join(text.split()) if ch.isprintable())[:MAX_BRIEF_LINE]
 
 
 def _flat(text: str) -> str:
@@ -117,6 +126,28 @@ class Extraction(BaseModel):
     due_date: date | None = None
     order_id: str | None = None
     issue_type: IssueType | None = None
+    wants: str | None = None
+    urgency: Urgency | None = None
+    missing: list[str] | None = None
+    draft_reply: str | None = None
+
+    # The brief is cut to size, not refused: a long draft must not cost the email its extraction.
+    @field_validator("wants")
+    @classmethod
+    def _short_wants(cls, v: str | None) -> str | None:
+        return None if v is None else _brief_line(v) or None
+
+    @field_validator("missing")
+    @classmethod
+    def _short_list(cls, v: list[str] | None) -> list[str] | None:
+        return None if v is None else [line for line in map(_brief_line, v) if line][:MAX_MISSING]
+
+    @field_validator("draft_reply")
+    @classmethod
+    def _plain_draft(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return "".join(ch for ch in v if ch.isprintable() or ch == "\n").strip()[:MAX_DRAFT] or None
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -152,7 +183,7 @@ class Extraction(BaseModel):
 
     def fields(self) -> dict:
         data = self.model_dump(mode="json", exclude_none=True)
-        for key in ("category", "confidence", "suspected_injection"):
+        for key in ("category", "confidence", "suspected_injection", *BRIEF_FIELDS):
             data.pop(key, None)
         return data
 

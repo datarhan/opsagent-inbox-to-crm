@@ -21,6 +21,16 @@ SYSTEM = (
 )
 
 
+#: added to SYSTEM only for a provider that is given it as system_suffix, together with an output schema
+BRIEF = (
+    " In this reply every key must be present: use null for what the email does not state. "
+    "Also give, for the person who handles the email: wants (what the sender wants, one line), "
+    'urgency ("low", "normal" or "high"), missing (a list of at most 5 things a person would have to ask the '
+    "sender for, empty when there is nothing), draft_reply (a short plain-text reply of at most 1,000 characters; "
+    "it is not sent without approval; promise no payment or refund)."
+)
+
+
 def _escape(text: str) -> str:
     return _DELIMITER.sub(r"&lt;\1&gt;", text)
 

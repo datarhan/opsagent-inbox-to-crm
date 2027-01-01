@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS provider_retries (
     runs         INTEGER NOT NULL,       -- runs that count towards the cap (see pipeline.run)
     updated_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS briefs (
+    message_hash TEXT PRIMARY KEY,
+    brief_json   TEXT NOT NULL           -- what a person is shown about the email (see opsagent/brief.py)
+);
 """
 
 
@@ -396,6 +400,19 @@ def _write_action(conn: sqlite3.Connection, record: dict, action: dict, sender_l
         )
 
 
+def _write_brief(conn: sqlite3.Connection, record: dict) -> None:
+    """Called inside the caller's write transaction. A released email gets a new brief."""
+    if record.get("brief") is not None:
+        conn.execute("INSERT OR REPLACE INTO briefs (message_hash, brief_json) VALUES (?,?)",
+                     (record["message_hash"], json.dumps(record["brief"], sort_keys=True)))
+
+
+def stored_brief(conn: sqlite3.Connection, message_hash: str) -> dict | None:
+    """The brief of one email, or None for a record from before briefs were kept."""
+    row = conn.execute("SELECT brief_json FROM briefs WHERE message_hash = ?", (message_hash,)).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
 def save(conn: sqlite3.Connection, record: dict, action: dict | None, sender_limit: Decimal = SENDER_LIMIT_24H,
          total_limit: Decimal = TOTAL_LIMIT_24H) -> bool:
     """Write one email's record, action and approval request in one transaction. False if already stored.
@@ -429,6 +446,7 @@ def save(conn: sqlite3.Connection, record: dict, action: dict | None, sender_lim
             conn.execute("ROLLBACK")
             return False
         conn.execute("DELETE FROM provider_retries WHERE message_hash = ?", (record["message_hash"],))
+        _write_brief(conn, record)
         if action is not None:
             _write_action(conn, record, action, sender_limit, total_limit)
         conn.execute("COMMIT")
@@ -499,6 +517,7 @@ def release(conn: sqlite3.Connection, record: dict, action: dict | None, by: str
             (record["category"], status, record["route"], record["confidence"],
              json.dumps(record["fields"], sort_keys=True), json.dumps(notes), record["provider"], by.strip(), now(),
              record["message_hash"]))
+        _write_brief(conn, record)
         if action is not None:
             _write_action(conn, record, action, sender_limit, total_limit)
         conn.execute("COMMIT")

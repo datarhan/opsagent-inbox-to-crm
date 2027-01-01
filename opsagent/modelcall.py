@@ -10,7 +10,9 @@ The ways to give up are kept apart:
 - a reply the model declined to give, or one cut off at the token limit (the adapters raise for these), is
   about the email as well, and the reason goes into the review note;
 - a rejected API key or an unknown model id raises ProviderAuthError at once: every later call would fail too.
-  So does a TypeError or AttributeError from the adapter: it and the installed SDK do not fit.
+  So does a TypeError or AttributeError from the adapter: it and the installed SDK do not fit;
+- ProviderStopped, raised by the recording and replaying providers (no credit, no budget, no recorded reply), is
+  passed on at once: no later call can be made either, and it says nothing about the email.
 """
 from __future__ import annotations
 
@@ -35,6 +37,10 @@ class ProviderAuthError(ProviderUnavailable):
     """The provider refused the credentials. Retrying, or going on to the next email, cannot help."""
 
 
+class ProviderStopped(ProviderAuthError):
+    """No further call can or may be made: no credit, no budget, or no recorded reply. A run ends here."""
+
+
 class ProviderRejected(Exception):
     """The provider answered, and refused this request for its content. Trying again cannot help this email."""
 
@@ -48,6 +54,11 @@ def _is_about_the_email(exc: Exception) -> bool:
     name = type(exc).__name__
     return (name in ("BadRequestError", "RequestTooLargeError", "UnprocessableEntityError")
             or "ContentFilter" in name or _status(exc) in (400, 413, 422))
+
+
+def out_of_credit(exc: Exception) -> bool:
+    """True when the account has no credit left. The API answers this with HTTP 400, like a bad request."""
+    return _is_about_the_email(exc) and "credit balance is too low" in str(exc).lower()
 
 
 def _is_auth_error(exc: Exception) -> bool:
@@ -93,40 +104,49 @@ def _json_object(text: str) -> dict:
     return data
 
 
-def extract(email: Email, provider, stats: CallStats, sleep=time.sleep, backoff_s: float = 0.5) -> Extraction | None:
-    """Validated extraction, or None when the provider keeps returning invalid output.
+def ask(provider, system: str, prompt: str, stats: CallStats, email_id: str, sleep=time.sleep,
+        backoff_s: float = 0.5) -> str:
+    """The provider's reply to one prompt, with retries on outages.
 
     Raises ProviderRejected when the provider refuses this request, ProviderUnavailable when every attempt
-    failed for another reason, and ProviderAuthError on a rejected key or model id.
+    failed for another reason, ProviderAuthError on a rejected key or model id and ProviderStopped when no call
+    can be made any more.
     """
+    for attempt in range(MAX_PROVIDER_ATTEMPTS):
+        try:
+            stats.calls += 1
+            stats.input_chars += len(system) + len(prompt)
+            reply = provider.complete(system, prompt)
+            stats.output_chars += len(reply or "")
+            if reply is None:
+                break
+            return reply
+        except ProviderStopped:
+            raise
+        except Exception as exc:  # any SDK or network error: retry, then leave the email for a later run
+            stats.provider_errors += 1
+            stats.notes.append(f"{email_id}: provider error {type(exc).__name__}")
+            if isinstance(exc, (TypeError, AttributeError)):
+                raise ProviderAuthError(f"the {getattr(provider, 'name', 'provider')} adapter and the installed "
+                                        f"SDK do not fit ({type(exc).__name__}: {str(exc)[:200]})") from exc
+            if getattr(exc, "about_the_email", False):
+                raise ProviderRejected(str(exc)) from exc
+            if _is_auth_error(exc):
+                raise ProviderAuthError(
+                    f"the provider rejected the credentials or the model id ({type(exc).__name__})") from exc
+            if _is_about_the_email(exc):
+                raise ProviderRejected(f"the provider refused this email ({type(exc).__name__})") from exc
+            if attempt + 1 < MAX_PROVIDER_ATTEMPTS:
+                sleep(backoff_s * (2**attempt))
+    raise ProviderUnavailable(f"{email_id}: no reply after {MAX_PROVIDER_ATTEMPTS} attempts")
+
+
+def extract(email: Email, provider, stats: CallStats, sleep=time.sleep, backoff_s: float = 0.5) -> Extraction | None:
+    """Validated extraction, or None when the provider keeps returning invalid output. Raises what ask raises."""
     user = build_user(email)
     prompt = user
     for repair in range(MAX_REPAIRS + 1):
-        reply = None
-        for attempt in range(MAX_PROVIDER_ATTEMPTS):
-            try:
-                stats.calls += 1
-                stats.input_chars += len(SYSTEM) + len(prompt)
-                reply = provider.complete(SYSTEM, prompt)
-                stats.output_chars += len(reply or "")
-                break
-            except Exception as exc:  # any SDK or network error: retry, then leave the email for a later run
-                stats.provider_errors += 1
-                stats.notes.append(f"{email.id}: provider error {type(exc).__name__}")
-                if isinstance(exc, (TypeError, AttributeError)):
-                    raise ProviderAuthError(f"the {getattr(provider, 'name', 'provider')} adapter and the installed "
-                                            f"SDK do not fit ({type(exc).__name__}: {str(exc)[:200]})") from exc
-                if getattr(exc, "about_the_email", False):
-                    raise ProviderRejected(str(exc)) from exc
-                if _is_auth_error(exc):
-                    raise ProviderAuthError(
-                        f"the provider rejected the credentials or the model id ({type(exc).__name__})") from exc
-                if _is_about_the_email(exc):
-                    raise ProviderRejected(f"the provider refused this email ({type(exc).__name__})") from exc
-                if attempt + 1 < MAX_PROVIDER_ATTEMPTS:
-                    sleep(backoff_s * (2**attempt))
-        if reply is None:
-            raise ProviderUnavailable(f"{email.id}: no reply after {MAX_PROVIDER_ATTEMPTS} attempts")
+        reply = ask(provider, SYSTEM, prompt, stats, email.id, sleep, backoff_s)
         try:
             return Extraction.model_validate(_json_object(reply))
         except (ValueError, ValidationError) as exc:

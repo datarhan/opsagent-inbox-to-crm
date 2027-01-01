@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from opsagent import guard, money, store, textnorm
+from opsagent import brief, guard, money, store, textnorm
 from opsagent.config import (APPROVAL_THRESHOLD, INVOICE_NUMBER_FORMAT, KNOWN_VENDORS, MAX_EMAIL_CHARS, MIN_CONFIDENCE,
                              ORDER_ID_FORMAT, SENDER_LIMIT_24H, SPAM_SENDER_DOMAINS, TOTAL_LIMIT_24H)
 from opsagent.modelcall import CallStats, ProviderAuthError, ProviderRejected, ProviderUnavailable, extract
@@ -49,6 +49,7 @@ def _record(email: Email, provider_name: str, **kw) -> dict:
     base.update(kw)
     if len(email.body) > MAX_EMAIL_CHARS:
         base["notes"] = [*base["notes"], f"only the first {MAX_EMAIL_CHARS} characters of the text are stored"]
+    base["brief"] = brief.build(email, base, None, None)
     return base
 
 
@@ -213,6 +214,16 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     skip_guard is for an email a person released from quarantine (see release): the pattern screen is not run
     again, everything after it is.
     """
+    read: list[Extraction] = []
+    record, action = _decide(email, provider, stats, threshold, sleep, skip_guard, read)
+    if read:
+        record["brief"] = brief.build(email, record, action, read[0])
+    return record, action
+
+
+def _decide(email: Email, provider, stats: CallStats, threshold: Decimal, sleep, skip_guard: bool,
+            read: list[Extraction]) -> tuple[dict, dict | None]:
+    """The steps of decide. A valid extraction is also put in read, for the brief."""
     name = provider.name
     # 1. deterministic rules: no model call for mail from known spam senders
     if email.sender_domain in SPAM_SENDER_DOMAINS:
@@ -233,6 +244,7 @@ def decide(email: Email, provider, stats: CallStats, threshold: Decimal = APPROV
     if ex is None:
         return _record(email, name, category="other", status="needs_review", route="model",
                        notes=["no valid model output"]), None
+    read.append(ex)
     if ex.suspected_injection:
         return _record(email, name, category="injection", status="quarantined", route="model",
                        confidence=ex.confidence, notes=["model flagged the email as an injection attempt"]), None
@@ -302,7 +314,8 @@ def run(emails: list[Email], provider, conn: sqlite3.Connection, threshold: Deci
     later run reads it again, at most MAX_RUNS_WITHOUT_REPLY times; then it goes to review too. Emails that
     failed before are tried after the fresh ones, so they cannot keep the rest of the inbox waiting.
 
-    The run stops early, and stats.stopped says why, on a rejected API key or model id, after
+    The run stops early, and stats.stopped says why, on a rejected API key or model id, when no further call can be
+    made (ProviderStopped: no credit or no budget; the email it was reading is left for the next run), after
     MAX_EMAILS_WITHOUT_REPLY emails in a row without a reply (an outage), and when that many emails in a row are
     refused, at the start of a run or in the middle of it, and the provider then refuses the harmless PROBE email
     too: that is a setting the provider rejects or an account it has stopped serving (a used-up credit balance

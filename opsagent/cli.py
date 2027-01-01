@@ -1,4 +1,4 @@
-"""Command line: python -m opsagent run | eval | approve | review | report."""
+"""Command line: python -m opsagent run | eval | compare | approve | review | report."""
 from __future__ import annotations
 
 import argparse
@@ -9,14 +9,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from opsagent import evaluate as ev
-from opsagent import pipeline, store
+from opsagent import compare, pipeline, store
 from opsagent.config import APPROVAL_THRESHOLD, SENDER_LIMIT_24H, TOTAL_LIMIT_24H
 from opsagent.modelcall import ProviderRejected, ProviderUnavailable
 from opsagent.providers import PROVIDERS, get_provider
-from opsagent.schemas import load_inbox
+from opsagent.schemas import load_emails, load_gold, load_inbox
 
 DEFAULT_INPUT = "data/emails.jsonl"
 DEFAULT_DB = "out/opsagent.db"
+DEFAULT_STATEFUL = "data/stateful.jsonl"
+DEFAULT_RECORDED = "data/recorded"
 
 
 def _threshold(text: str) -> Decimal:
@@ -54,6 +56,20 @@ def _parser() -> argparse.ArgumentParser:
     evalp.add_argument("--out", default="out")
     evalp.add_argument("--price-in", type=float, help="USD per million input tokens, for the cost line")
     evalp.add_argument("--price-out", type=float, help="USD per million output tokens, for the cost line")
+
+    cmp_ = sub.add_parser("compare", help="Claude alone against Claude inside OpsAgent, on the labelled emails")
+    mode = cmp_.add_mutually_exclusive_group()
+    mode.add_argument("--pilot", action="store_true", help="a few emails only, with the projected cost of the full run")
+    mode.add_argument("--replay", action="store_true", help="score the recorded replies again; no key, no calls")
+    mode.add_argument("--audit", action="store_true", help="list why each email labelled hold has to wait; no calls")
+    cmp_.add_argument("--max-usd", type=_threshold, default=Decimal("9.50"),
+                      help="most that all live runs on the same --budget file may cost together")
+    cmp_.add_argument("--effort", choices=("low", "medium", "high"), default=compare.EFFORT, help="for both arms")
+    cmp_.add_argument("--input", default=DEFAULT_INPUT)
+    cmp_.add_argument("--stateful", default=DEFAULT_STATEFUL, help="emails run after --input with state carried over")
+    cmp_.add_argument("--raw", default=f"{DEFAULT_RECORDED}/raw.jsonl", help="the recorded replies")
+    cmp_.add_argument("--out", default=DEFAULT_RECORDED, help="folder for results.json and results.md")
+    cmp_.add_argument("--budget", default="out/compare-budget.db", help="where the spending is kept")
 
     ap = sub.add_parser("approve", help="list the approval queue, or decide one queued action")
     ap.add_argument("--db", default=DEFAULT_DB)
@@ -158,6 +174,48 @@ def _review(args) -> int:
     return 0
 
 
+def _compare(args) -> int:
+    sets = {}
+    for name, path in (("main", args.input), ("stateful", args.stateful)):
+        if not Path(path).is_file():
+            print(f"input file not found: {path}", file=sys.stderr)
+            return 2
+        sets[name] = (load_emails(path), load_gold(path))
+    if args.audit:
+        print("\n".join(_shown(line) for line in compare.audit_text(sets).splitlines()))
+        return 0
+    try:
+        a, b = (compare.replay(args.raw, args.effort) if args.replay
+                else compare.live(args.raw, args.max_usd, args.budget, args.effort))
+    except ProviderUnavailable as exc:
+        print(f"not started: {exc}", file=sys.stderr)
+        return 1
+    todo = sets
+    if args.pilot:
+        emails, gold = sets["main"]
+        todo = {"main": ([email for email in emails if email.id in compare.PILOT_IDS], gold)}
+
+    def show(arm: str, email, got: dict) -> None:
+        for line in compare.call_lines(arm, email, got):
+            print(_shown(line), flush=True)
+
+    results = compare.run(todo, a, b, on_email=None if args.replay else show)
+    if results["stopped"]:
+        print(f"stopped early: {_shown(results['stopped'])}. No results were written. Replies recorded so far are "
+              "kept, and a rerun goes on from there", file=sys.stderr)
+        return 1
+    if args.pilot:
+        usd = compare.projected(results, sets)
+        print(f"projected cost of the full run: ${usd:.2f} (limit ${args.max_usd:.2f})")
+        if usd > compare.PILOT_LIMIT_USD:
+            print(f"over ${compare.PILOT_LIMIT_USD}: run the pilot again with --effort low")
+        return 0
+    json_path, md_path, same = compare.write(results, args.out)
+    print(compare.to_markdown(results))
+    print(f"wrote {json_path} ({'unchanged' if same else 'new or changed'}) and {md_path}")
+    return 0
+
+
 def _main(args) -> int:
     if args.command == "run":
         if not Path(args.input).is_file():
@@ -242,6 +300,8 @@ def _main(args) -> int:
             print(f"database not found: {args.db} (run the pipeline first)", file=sys.stderr)
             return 2
         return _review(args)
+    if args.command == "compare":
+        return _compare(args)
     if args.command == "report":
         if not Path(args.db).is_file():
             print(f"database not found: {args.db} (run the pipeline first)", file=sys.stderr)

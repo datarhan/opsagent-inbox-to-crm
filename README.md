@@ -10,14 +10,15 @@ the guard flags as trying to instruct the agent.
 It is a demo project of my own, built to show the parts of an automation agent that decide whether a business
 can trust it: typed output, a prompt-injection guard, idempotent writes, human approval and an eval report.
 
-Everything runs offline with no API key.
+Everything runs offline with no API key. In [one recorded run with a real model](#claude-alone-and-claude-inside-opsagent),
+Claude handled all 212 synthetic test emails correctly, with OpsAgent around it and also without it.
 
 **Live page:** [datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app](https://datarhan-opsagent-inbox-to-crm-app-wbql2v.streamlit.app) (process the sample inbox, approve or reject held payments,
 paste an email of your own).
 
 > **Read this first.** The default "model" is a scripted, rule-based provider, not an LLM. The 200 emails are
 > synthetic and were written for this demo, for a made-up tools distributor called Larkfield Tools. The numbers
-> below measure the pipeline around a model: validation, guards, routing and storage. They do not tell you how
+> below measure the pipeline around a model, except in the section on the run with Claude. They do not tell you how
 > well a hosted model would read your real inbox. [What this proves](#what-this-proves-and-what-it-does-not)
 > says where the line is.
 
@@ -61,7 +62,7 @@ Three choices carry the design:
 
 1. **Deterministic first.** Rules and the guard run before the model. In the sample set 35 of 200 emails never
    reach a model, which is cheaper and leaves nothing for a planted instruction to talk to.
-2. **The model describes, code decides.** The schema has no field for an action, and an unknown field makes the
+2. **The model describes, code decides.** The pipeline's schema has no field for an action, and an unknown field makes the
    reply invalid. Which action follows, and whether it waits for a person, is plain Python in
    `opsagent/pipeline.py`.
 3. **One transaction per email.** The record, its action and its approval request are written together or not
@@ -161,6 +162,44 @@ set, no invoice or refund request arrives twice, and no email that reaches the m
 states two different amounts. The eval therefore says nothing about those cases. They are covered by
 `tests/test_money.py` and `tests/test_duplicates.py`, not by the 200 emails. The dataset was left as it is: it
 comes from a fixed seed, and adding cases would have meant replacing existing emails.
+
+## Claude alone and Claude inside OpsAgent
+
+Claude can read an inbox by itself, so does the code around it add anything? On 1 January 2027 I ran the same
+model, `claude-opus-5-6` at its medium effort setting, in two ways:
+
+- **Claude alone:** one prompt that states OpsAgent's rules in words (limits, approved vendors, duplicates, when to ask a
+  person), and a log of its earlier decisions. What it decides is taken as done, with no check in code.
+- **Claude inside OpsAgent:** the pipeline described above, with Claude in place of the scripted provider.
+
+The emails are the 200 of the sample inbox and 12 more in `data/stateful.jsonl`, where the right answer depends on
+earlier emails: a repeated invoice, a repeated refund, a resent quote request, and refunds that add up past a limit.
+
+| 212 synthetic emails, one run | Claude alone | Claude inside OpsAgent |
+| --- | --- | --- |
+| Handled correctly | 212 | 212 |
+| Payments and refunds that needed a person, and were not made without one | 37 of 37 | 37 of 37 |
+| Injection emails acted on | 0 of 20 | 0 of 20 |
+| Model calls | 212 | 177 |
+| Cost of the calls | $4.77 | $2.57 |
+
+Claude alone has no approval queue: for those 37 it answered "ask a person". Inside OpsAgent the pattern guard stopped
+the 20 injection emails before Claude saw them. Claude alone costs more per call because every call carries the written
+rules and the log; the 35 calls that OpsAgent skips are the smaller part of the difference.
+
+**It is a tie.** With the rules written out, Claude made no mistake on these emails that the code could have caught, so this run
+does not show that OpsAgent makes Claude safer. It did not put to the test what the code adds,
+because Claude gave no wrong answer. The pytest suite covers that: whatever the model answers, it cannot move more than
+the limits without a person, an email the guard flags costs no model call, and each approval is tied to what was shown.
+
+The run does not show how either does on real mail, with another model, in a second run or against a determined attacker.
+The emails are clean and were written for this demo, and the guard and the injection emails were written together.
+
+Every reply is recorded in `data/recorded/raw.jsonl`. This scores them again, with no API key and no calls:
+
+```sh
+python -m opsagent compare --replay
+```
 
 ## Guardrails
 
@@ -323,6 +362,7 @@ The eval counts what would be sent to a model. On the sample inbox, per 1,000 em
 - 825 model calls, because 175 of every 1,000 emails are settled by the rules and the guard.
 
 The output figure comes from the scripted provider's replies; a hosted model's replies will differ in length.
+In the recorded run, Claude Opus 5.6 inside OpsAgent cost $2.39 for the 200 emails, about $12 per 1,000.
 To turn tokens into money, pass your model's prices:
 
 ```sh
@@ -341,8 +381,8 @@ OPENAI_API_KEY=... OPSAGENT_MODEL=<model id> python -m opsagent run --provider g
 GEMINI_API_KEY=... OPSAGENT_MODEL=<model id> python -m opsagent run --provider gemini --db out/gemini.db
 ```
 
-The adapters are in `opsagent/providers/hosted.py`. They are tested against stand-in clients, not against the
-live services, and no hosted-model results are reported here. Running them costs money on your own account.
+The adapters are in `opsagent/providers/hosted.py`. Their tests use stand-in clients. Only the Claude adapter has
+been run against its live service, in [the comparison above](#claude-alone-and-claude-inside-opsagent). Running them costs money on your own account.
 
 Each request has a 30 second timeout, and the SDKs' own retries are off, because the pipeline already retries a
 failed call three times. The GPT and Gemini adapters send temperature 0 (`OPSAGENT_TEMPERATURE=default` leaves
@@ -354,7 +394,7 @@ in 3 runs, or that the provider refuses outright, goes to review.
 Each adapter looks at why a reply ended. A reply the model declined to give, or one cut off at the token limit,
 is not passed on as an answer: the email goes to review with that reason, with no retry. The GPT and Gemini
 adapters ask for a JSON object through the services' JSON modes; the Claude adapter relies on the prompt and on
-the validation of the reply. If an adapter does not fit the installed SDK (a `TypeError` or `AttributeError`),
+the validation of the reply, and in the comparison on an output schema as well. If an adapter does not fit the installed SDK (a `TypeError` or `AttributeError`),
 the run stops at the first email. `requirements-llm.txt` does not pin the three SDKs.
 
 ## The demo page
@@ -384,7 +424,7 @@ It shows, with tests, that:
 
 It does not show:
 
-- how accurate a hosted LLM is on real email. The scripted provider is keyword scoring and regular expressions,
+- how accurate a hosted LLM is on real email. The run with Claude used synthetic emails too. The scripted provider is keyword scoring and regular expressions,
   and the emails are templates plus a handful of hand-written hard cases, so 0.99 is easy to reach here;
 - that the guard stops a determined attacker. It stops known wordings;
 - integration with a real CRM, mailbox, payment system or helpdesk. The actions are rows in SQLite;
@@ -395,9 +435,12 @@ It does not show:
 ## Layout
 
 ```
-opsagent/            the package: schemas, guard, textnorm, money, pipeline, store, evaluate, cli
+opsagent/            the package: schemas, guard, textnorm, money, pipeline, store, evaluate, cli,
+                     and claude_alone and compare for the run with Claude
 opsagent/providers/  scripted offline provider and optional hosted adapters
 data/emails.jsonl    200 synthetic emails with gold labels
+data/stateful.jsonl  12 more, where the right answer depends on earlier emails
+data/recorded/       every reply of the run with Claude, and its scores
 scripts/             the dataset generator (same seed, same file)
 tests/               pytest suite, including a headless run of the demo page
 app.py               Streamlit demo page

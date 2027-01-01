@@ -12,8 +12,8 @@ claude-haiku-5-5 thinks before it answers, so its token limit leaves room for th
 Every adapter looks at why the reply ended before it returns the text. A reply the model declined to give, or one
 that was cut off at the token limit, is not handed on as if it were an answer: NoAnswer is raised, modelcall sends
 the email to review with the reason, and nothing is retried (the next reply would end the same way). GPT and
-Gemini are asked for a JSON object through their JSON modes. The Claude adapter is not: the prompt asks for JSON
-and the reply is validated, as before.
+Gemini are asked for a JSON object through their JSON modes. The Claude adapter is held to a JSON schema only when
+it is given one; without, the prompt asks for JSON. The reply is validated either way.
 """
 from __future__ import annotations
 
@@ -21,6 +21,42 @@ import os
 
 #: seconds one request may take before it counts as a provider error
 TIMEOUT_S = 30.0
+
+
+def json_object(properties: dict) -> dict:
+    """A JSON Schema object as structured output wants it: every key required, no other key allowed."""
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+def one_of(*values: str) -> dict:
+    return {"type": "string", "enum": list(values)}
+
+
+def nullable(kind: dict) -> dict:
+    return {"anyOf": [kind, {"type": "null"}]}
+
+
+TEXT = {"type": "string"}
+#: schemas.Extraction as a JSON Schema. Ranges and lengths are left to Extraction, which validates the reply
+EXTRACTION_SCHEMA = json_object({
+    "category": one_of("lead", "invoice", "support", "spam", "other"),
+    "confidence": {"type": "number"},
+    "suspected_injection": {"type": "boolean"},
+    "contact_email": nullable(TEXT),
+    "company": nullable(TEXT),
+    "interest": nullable(TEXT),
+    "vendor": nullable(TEXT),
+    "invoice_number": nullable(TEXT),
+    "amount": nullable({"type": "number"}),
+    "currency": nullable(one_of("USD", "EUR", "GBP")),
+    "due_date": nullable(TEXT),
+    "order_id": nullable(TEXT),
+    "issue_type": nullable(one_of("refund_request", "defect", "shipping", "account", "other")),
+    "wants": TEXT,
+    "urgency": one_of("low", "normal", "high"),
+    "missing": {"type": "array", "items": TEXT},
+    "draft_reply": TEXT,
+})
 
 
 class NoAnswer(Exception):
@@ -54,26 +90,63 @@ def _temperature() -> float | None:
     return None if raw in ("", "default", "none") else float(raw)
 
 
+def claude_answer(stop_reason, text: str) -> str:
+    """The text of a Claude reply, or NoAnswer when the reply ended in a way that makes it no answer."""
+    reason = _reason(stop_reason)
+    _check(reason, ("refusal",), ("max_tokens", "model_context_window_exceeded"))
+    if reason == "schema_enforcement_failed":
+        raise NoAnswer(f"the reply could not be made to fit the output schema ({reason})")
+    return text
+
+
+def claude_settings(model: str | None = None, effort: str | None = None, schema: dict | None = None,
+                    system_suffix: str = "", max_tokens: int = 2000) -> dict:
+    """What decides a Claude request besides the prompt. Needs no SDK and no key, so a replay can use it."""
+    return {"model": model or _model("claude-haiku-5-5"), "effort": effort, "schema": schema,
+            "system_suffix": system_suffix, "max_tokens": max_tokens}
+
+
+def _usage(msg) -> dict | None:
+    """The token counts of a reply, or None when the API gave none."""
+    usage = getattr(msg, "usage", None)
+    counts = {name: getattr(usage, name, None) for name in ("input_tokens", "output_tokens")}
+    return counts if all(isinstance(n, int) for n in counts.values()) else None
+
+
 class ClaudeProvider:
+    """last holds the latest reply (text, usage, stop_reason, model), or None when the call got no reply."""
+
     name = "claude"
 
-    def __init__(self, client=None, model: str | None = None):
+    def __init__(self, client=None, model: str | None = None, effort: str | None = None, schema: dict | None = None,
+                 system_suffix: str = "", max_tokens: int = 2000):
         if client is None:
             import anthropic
 
             client = anthropic.Anthropic(max_retries=0, timeout=TIMEOUT_S)
         self._client = client
-        self._model = model or _model("claude-haiku-5-5")
+        self.settings = claude_settings(model, effort, schema, system_suffix, max_tokens)
+        self._model = self.settings["model"]
+        self.last: dict | None = None
 
     def complete(self, system: str, user: str) -> str:
+        self.last = None
+        s, output = self.settings, {}
+        if s["effort"] is not None:
+            output["effort"] = s["effort"]
+        if s["schema"] is not None:
+            output["format"] = {"type": "json_schema", "schema": s["schema"]}
         msg = self._client.messages.create(
             model=self._model,
-            max_tokens=2000,
-            system=system,
+            max_tokens=s["max_tokens"],
+            system=system + s["system_suffix"],
             messages=[{"role": "user", "content": user}],
+            **({"output_config": output} if output else {}),
         )
-        _check(_reason(getattr(msg, "stop_reason", None)), ("refusal",), ("max_tokens",))
-        return "".join(block.text for block in msg.content if getattr(block, "type", "") == "text")
+        text = "".join(block.text for block in msg.content or [] if getattr(block, "type", "") == "text")
+        self.last = {"text": text, "usage": _usage(msg), "stop_reason": _reason(getattr(msg, "stop_reason", None)) or None,
+                     "model": getattr(msg, "model", None)}
+        return claude_answer(self.last["stop_reason"], text)
 
 
 class GPTProvider:
